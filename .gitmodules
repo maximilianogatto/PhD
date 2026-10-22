@@ -12,3 +12,6 @@
 	path = src/drivers/RFSoC 4x2
 	url = https://github.com/maximilianogatto/RFSoC4x2_driver.git
 	branch = main
+[submodule "src/cavity3d"]
+	path = src/cavity3d
+	url = https://github.com/maximilianogatto/cavity3d.git
