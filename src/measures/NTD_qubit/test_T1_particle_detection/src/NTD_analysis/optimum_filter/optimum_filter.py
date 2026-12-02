@@ -95,7 +95,8 @@ class FilteredStream:
 
     def triggers(self, k: float = 5.0, distance_s: Optional[float] = None, local: bool = True,
                  window_s: float = 5.0, block_s: float = 0.5, mirror: bool = False,
-                 blocks: Optional[Tuple[np.ndarray, np.ndarray]] = None, veto: Optional[np.ndarray] = None
+                 blocks: Optional[Tuple[np.ndarray, np.ndarray]] = None, veto: Optional[np.ndarray] = None,
+                 scheme: str = "window", burst: Optional[Tuple[float, float]] = (0.12, 2.0), burst_s: float = 0.1
                  ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Events found ON THE FILTERED SIGNAL: peaks of the output above k * sigma.
 
@@ -111,6 +112,15 @@ class FilteredStream:
                     lobes of the pulse (~20 % of it), which are not noise
         blocks      local_sigma() already computed (centres, sigma): not computed again
         veto        mirror only: the real triggers already found (segment samples): not searched again
+        scheme      "window" (default): the thesis algorithm (4.3.1): the first sample above threshold opens a window of
+                    N/2 samples; the maximum in it is the trigger (position and amplitude); the search goes on after the
+                    window. "peaks": the largest peak of every dead time (find_peaks, distance = distance_s), which also
+                    drops small pulses on both sides of a big one
+        burst       (frac, sigmas) or None. Noise-burst veto, the thesis's baseline-rms cut on the filtered signal: the
+                    robust scatter (MAD) of the output within +- burst_s of the trigger must not exceed what the pulse
+                    itself explains: excess = sqrt(MAD^2 - sigma^2) <= max(frac * amplitude, sigmas * sigma). A pulse
+                    rings at <= ~8 % of its height around it; a burst of noise scatters over its whole length at
+                    ~20 % or more of the 'amplitude' it fakes (seg 0, 486.8 s: 21 %)
         Returns (segment samples, amplitudes [V], sigma at each trigger [V])."""
         v = -self.values if mirror else self.values
         n_win = int(self.params.get("N", 1))
@@ -120,20 +130,50 @@ class FilteredStream:
             floor = float(bs.min())
         else:
             floor = self.sigma
-        pk, props = find_peaks(v, height=k * floor, distance=distance)  # candidates above the lowest threshold
-        sig = np.interp(pk, centres, bs) if local else np.full(len(pk), self.sigma)
-        keep = props["peak_heights"] >= k * sig                         # above the threshold where they are
+        if scheme == "peaks":
+            pk, props = find_peaks(v, height=k * floor, distance=distance)  # candidates above the lowest threshold
+            hts = props["peak_heights"].astype(np.float64)
+            sig = np.interp(pk, centres, bs) if local else np.full(len(pk), self.sigma)
+            keep = hts >= k * sig                                       # above the threshold where they are
+        elif scheme == "window":
+            cand = np.flatnonzero(v >= k * floor)                       # samples above the lowest threshold
+            if local and len(cand):
+                cand = cand[v[cand] >= k * np.interp(cand, centres, bs)]  # ... and above it where they are
+            elif len(cand):
+                cand = cand[v[cand] >= k * self.sigma]
+            width = max(1, n_win // 2)                                  # thesis: window of N/2 from the first crossing
+            pk_l, j = [], 0
+            while j < len(cand):
+                a = int(cand[j])
+                pk_l.append(a + int(np.argmax(v[a:a + width])))
+                j = int(np.searchsorted(cand, a + width))               # continue after the window
+            pk = np.asarray(pk_l, dtype=np.int64)
+            hts = v[pk].astype(np.float64) if len(pk) else np.zeros(0)
+            sig = np.interp(pk, centres, bs) if local else np.full(len(pk), self.sigma)
+            keep = np.ones(len(pk), dtype=bool)
+        else:
+            raise ValueError(f"scheme must be 'window' or 'peaks', not {scheme!r}")
+        if burst is not None and len(pk):
+            frac, nsig = burst
+            half = max(1, int(burst_s * self.rate))
+            sg = float(np.median(self.local_sigma(window_s, block_s)[1])) if blocks is None else float(np.median(blocks[1]))
+            for i in np.flatnonzero(keep):
+                w = v[max(0, pk[i] - half):pk[i] + half + 1]
+                mad = 1.4826 * float(np.median(np.abs(w - np.median(w))))
+                excess = np.sqrt(max(mad * mad - sg * sg, 0.0))
+                if excess > max(frac * hts[i], nsig * sg):
+                    keep[i] = False
         if mirror:
             # the filter output of a pulse has NEGATIVE side lobes (~20 % of the peak, ~10 ms before it: the notches
             # of the noise lines make it ring). On -output they look like triggers of 0.2 x the pulse; they are
             # pulses, not noise. So the mirror search ignores everything within one dead time of a real trigger.
             real = (veto if veto is not None else
-                    self.triggers(k, distance_s, local, window_s, block_s, blocks=blocks)[0]) - self.first
+                    self.triggers(k, distance_s, local, window_s, block_s, blocks=blocks, scheme=scheme, burst=burst, burst_s=burst_s)[0]) - self.first
             if len(real):
                 j = np.searchsorted(real, pk)                           # the real triggers either side of each peak
                 left, right = real[np.clip(j - 1, 0, len(real) - 1)], real[np.clip(j, 0, len(real) - 1)]
                 keep &= np.minimum(np.abs(pk - left), np.abs(pk - right)) > distance
-        return self.first + pk[keep], props["peak_heights"][keep].astype(np.float64), sig[keep]
+        return self.first + pk[keep], hts[keep], sig[keep]
 
 
 @dataclass
