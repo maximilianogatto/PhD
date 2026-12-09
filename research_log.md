@@ -1,4 +1,75 @@
 # Research Log
+
+## 09/12/2026 - wednesday
+**Done**
+- Group meeting. #meeting
+- Update research log. #doc
+- [daq] `manifest.jsonl` has the start of the run and the close time of every segment (`wall`, UTC; Spain = UTC+1 in winter). Use it for the dates in the logs. #learn
+
+## 07/12/2026 - monday
+**Done**
+- [ntd_qubit] change the Yebes' HEMT for Low Noise Amplifier (LNA).
+  - Using the same bracket we have in Bluefors.
+  - Change the alimentation PIN soldering the cables.
+  - Change voltage source to 12 V.
+
+**ToDo**
+- [ntd_qubit] Check cavity's conenction (IN and OUT).
+
+## 05/12/2026 - saturday
+**Errors**
+- [ntd_qubit] we cannot see the resonance, so we decide to warm up the fridge and change the Yebes HEMT for Low Noise Amplifier (LNA) because Yebes is not working properly.
+
+## 04/12/2026 - friday
+**Done**
+- [ntd_qubit] Elia, Ari and I have a meeting with Hawraa to discuss about which type of source we should use for NTD calibration. The conclusion were:
+  - We should try with alpha source (which we have in the lab, made by Hawraa) and put it facing the silicon (inside the fridge).
+- [ntd_qubit] We place the source in the position but now we should't rotate the caity because the source is free, I mean it is not fixed to the cavity. So we should be careful with the cavity rotation. For that reason we add 90 degree SMA conector to the cavity ports and put it inside the 2 shields (mu metal and aluminium). Then, close the firdge and start cold down (we were in the lab on friday until 21 o'clock...).
+
+**Errors**
+- [ntd_qubit] We cannot see the cavity resonance at room temperature, but probably because the lines are not superconductor yet, so Niobium titanium lines have high losses. 
+
+**ToDo**
+- [ntd_qubit] Check the cavity resonance at low temperature ~4K (after cold down but before condensing).
+
+## 03/12/2026 - thursday
+**Done**
+- [ntd_qubit] Finish the filter script and test it with the data along 1 day. We found that:
+  - The filter works properly and we can see the pulses in the data  (also detect peaks which were not detected in pretriger).
+  - The filter is not working properly with the noise, so we should check it and fix it.
+- Presentation of the results of the NTD qubit project to Hawraa them. #presentation
+- [ntd_qubit] `Recording.select([...])` and `Recording.merge(a, b)`: pick hours or join runs without copying data (same rate only: 25 031 ≠ 25 000 S/s). #feature
+- [ntd_qubit] Filter 3x faster (24 h: 73 → 22.5 s): overlap-add + float32, same result. #feature
+- [ntd_qubit] `comparation_free_source_24g.ipynb` with `plot_hist_compare` (same bins, reference, ratio, `density`). Filtered rate: 65 / 60 / 68 per hour (free+pulses / source / source+pulses): the source adds no events. #analysis
+
+**Errors**
+- [ntd_qubit] Pre-trigger + filter in one pass is not faster: reading the files takes ~0.15 s per hour, computing ~1 s. #learn
+
+## 02/12/2026 - wednesday
+**Done**
+- [ntd_qubit] The package works on a whole `Recording`: `pretrigger.run(rec)`, `NoiseLayout.of_recording(rec, events, window_ms)`, `of.apply(rec, events)`; events save/load. The noise window is set in ms (328 ms → N = 8200). #feature
+- [ntd_qubit] Fits in parallel processes: 24 h in 44 s. For the filter threads are better (limited by memory). #feature
+- [ntd_qubit] Filter-weighted noise stability correlates 0.98-0.99 with the σ measured per hour (broadband 0.02-0.25); hours 15-23 are 14-19 % worse. #analysis
+
+**Errors**
+- [ntd_qubit] The filter output rings around big pulses (~10 % lobes, -20 % at -9 ms) and they were taken as triggers. Side-lobe veto `lobe_frac` = 0.15: 2178 → 1522 triggers. #learn
+
+## 01/12/2026 - tuesday
+**Done**
+- [ntd_qubit] Calibration measurement: 
+  - 1 day without the radioactive source and sending pulses to the qubit.
+- [ntd_qubit] Fit quality: $\delta = \sqrt{\chi^2_{pulse}-1}/SNR$ over t0 to t0 + 3 τ, ranked by $\max(\delta, \text{noise}/\text{amplitude})$. Pile-up flag fixed; $\tau_t$ in the shape check. #feature
+- [ntd_qubit] Windows in ms (fit 30 + 100 ms; template 40 ms + 7 τ); the filter zero-pads the template, so template and noise windows are independent. Template = average of the 10 best of all 24 h (`fit_segments`, `best_of`, `PeakLayout.from_segments`). #feature
+- [ntd_qubit] `filter_24h.ipynb`: the full 24 h pipeline (noise, peaks in mV, PSD, build/save/load the filter, filtered peaks). Line rms bug fixed. #feature
+
+**Errors**
+- [ntd_qubit] PSD for the filter: rectangular window, not Hann (Hann: expected σ 0.95 mV, measured 1.14; rectangular 1.08 vs 1.08). Noise windows > 0.33 s are worse (best 328 ms). `f_min` cut: no gain. #learn
+
+**ToDo**
+- [ntd_qubit] The pre-trigger misses some big pulses (seg 10, 263 s, 167 mV): check the width cut.
+- [ntd_qubit] `peak_layout.ipynb` still uses `noise.psd`: switch to `psd_filter`.
+- [ntd_qubit] Rebuild the filter for other rates; threshold from the mirror count; keV calibration with the alpha source.
+
 ## 30/11/2026 - monday
 **Done**
 - [ntd_qubit] Finish peak layout in the optimum filter:
@@ -53,6 +124,7 @@
 - [ntd_qubit] Noise layout: margins in units of the pulse width (1 before, 5 after), selection band mean ± n_std·std, traces kept as uint32.
 - [ntd_qubit] Spectral lines of the noise with references (mains 50 Hz, pulse tube 1.4 Hz): the non-mains lines (316, 443, 523, 613, 710, 980, 1113 Hz) are modulated at 1.4 Hz → pulse tube (1113 Hz: 21x). Same lines and size in both sources: cryostat, not the source. 50/100 Hz not modulated. #analysis
 - [doc] Read Mancuso et al. 2019 (energy threshold from the noise trigger rate). #doc
+- [ntd] Compare noise between comercial source and Manel source. I sent the data to Manel to modify the source.
 
 **Errors**
 - [ntd_qubit] Commercial source: the noise is not stationary, bursts of 10-20 mV for minutes (first 12 min, ~22, 36, 42, 48-60 min). mean ± std is centred between the quiet peak and the bursts, so its PSD mixes both: the source comparison was unfair.
