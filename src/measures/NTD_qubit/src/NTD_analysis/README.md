@@ -84,7 +84,7 @@ errors included. Their figures go to the same folder.
 `build`, in `build_dir`:
 `01_signal_baseline`, `02_pretrigger_heights`, `03_noise_selection`, `04_noise_psd`, `05_noise_stability`,
 `06_best_pulse_fits`, `07_template`, `08_pulse_spectra`, `09_resolution`, `10_filter_composition`,
-`11_padded_template`.
+`11_padded_template`, `baseline_drift` as the last one (the baseline level and the noise of every segment, in mV: a fridge event shows as a step).
 
 **`report.md`** (in `build_dir`) is written by `build` at the end: the result (resolution expected and measured,
 pulses used, triggers per segment), the settings used, and every figure above in order. Open it in VS Code

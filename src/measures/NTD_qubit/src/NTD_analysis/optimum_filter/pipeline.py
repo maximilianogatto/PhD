@@ -45,9 +45,28 @@ def build(config: Union[PathLike, Config], out: Optional[PathLike] = None, verbo
         noises = _noise(cfg, rec, events, cfg.analysis.N, save)
         peak, best = _template(cfg, rec, events, noises, save)
         path = _filter(cfg, rec, peak, best, noises, save, out / "filter.npz")
+        _plot_drift(rec, save)
         _report(cfg, rec, events, path, out)
         _summary(cfg)
     return path
+
+
+def _plot_drift(rec: Any, save: Callable[[str], None]) -> None:
+    """The baseline level and the noise of every segment, in mV: how much they move over the run (a fridge event
+    shows as a step). Quick statistics from a subsample of each segment."""
+    import matplotlib.pyplot as plt
+    print("\n==== baseline and noise per segment")
+    idx = list(rec.segments)
+    st = [rec.segment(i).sample_stats() for i in idx]
+    base = [rec.segment(i).to_volts(s["median"]) * 1e3 for i, s in zip(idx, st)]
+    noise = [s["std"] * rec.volts_per_code * 1e3 for s in st]
+    print(f"baseline {min(base):.2f} .. {max(base):.2f} mV (range {max(base) - min(base):.2f} mV); "
+          f"noise std {min(noise):.3f} .. {max(noise):.3f} mV")
+    fig, ax = plt.subplots(2, 1, sharex=True, figsize=(9, 5))
+    ax[0].plot(idx, base, "o-"); ax[0].set_ylabel("baseline median [mV]")
+    ax[1].plot(idx, noise, "o-"); ax[1].set_ylabel("noise std [mV]"); ax[1].set_xlabel("segment")
+    ax[0].set_title(f"{rec.name}: baseline and noise of each segment")
+    save("baseline_drift")
 
 
 def _report(cfg: Config, rec: Any, events: Any, filter_file: Path, out: Path) -> Path:
