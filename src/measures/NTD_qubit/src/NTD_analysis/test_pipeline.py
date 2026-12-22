@@ -1,5 +1,5 @@
 """End-to-end check of `optimum_filter build` and `apply` on a synthetic DAQ run (white noise + pulses of known
-amplitude, 2 files of 2 minutes). Run from this folder:  python test_pipeline.py   (about a minute; plain asserts)."""
+amplitude, 2 run folders of one 2-minute file each, merged into one recording). Run from this folder:  python test_pipeline.py   (about a minute; plain asserts)."""
 import json
 import tempfile
 from pathlib import Path
@@ -18,9 +18,9 @@ def pulse(n: int) -> np.ndarray:
     return p / p.max()
 
 
-def fake_run(folder: Path, seconds: float = 120, files: int = 2) -> dict:
+def fake_run(folder: Path, seconds: float = 120, files: int = 1, seed: int = 3) -> dict:
     """A DAQ long-run folder as the USB-6289 driver writes it: manifest.jsonl + uint32 offset-binary codes."""
-    rng = np.random.default_rng(3)
+    rng = np.random.default_rng(seed)
     folder.mkdir(parents=True)
     n, shape = int(seconds * RATE), pulse(int(0.2 * RATE))
     lines = [dict(event="start", channels=["ai9"], nominal_rate=RATE, datatype="uint32",
@@ -44,11 +44,12 @@ def fake_run(folder: Path, seconds: float = 120, files: int = 2) -> dict:
 if __name__ == "__main__":                                # the pulse fits run in processes, which re-import this
     with tempfile.TemporaryDirectory() as tmp:
         tmp = Path(tmp)
-        truth = fake_run(tmp / "run")
+        a, b = fake_run(tmp / "run_a"), fake_run(tmp / "run_b", seed=4)
+        truth = {0: a[0], 1: b[0]}                        # the two folders merged: segment 0 from run_a, 1 from run_b
         cfg = tmp / "config.json"
         cfg.write_text("""{
-          "recording": {"daq_run": "run", "channel": "ai9", "name": "synthetic"},   // relative to this file
-          "analysis": {"segments": "all", "N": 8200, "k": 8, "min_snr": 20, "n_best": 10, "n_workers": 4,},
+          "recording": {"daq_run": ["run_a", "run_b"], "channel": "ai9", "name": "synthetic"},   // relative to this file
+          "analysis": {"segments": "all", "window_ms": 328, "k": 8, "min_snr": 20, "n_best": 10, "n_workers": 4,},
           "build_dir": "out/filter", "apply_dir": "out/apply",
         }""")
         main(["build", str(cfg)])

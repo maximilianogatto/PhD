@@ -18,6 +18,8 @@ import json
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
+import numpy as np
+
 from .config import Config, PathLike, RecordingConfig, scale_from_range
 
 #: sample formats written by the driver (drivers/DAQ/NIUSB-6289_v2/_constants.py): numpy dtype and code convention
@@ -93,3 +95,32 @@ def config_from_daq_run(run_dir: PathLike, channel: str = "ai9", segments: Optio
         start_samples=[e.get("start_sample") for e in entries],
         start_wall=header.get("wall"), scaling_coeff=sc.get("scaling_coeff"))
     return Config(recording, output_dir=output_dir, metadata=metadata)
+
+
+def config_from_daq_runs(run_dirs: Sequence[PathLike], channel: str = "ai9", name: Optional[str] = None) -> Config:
+    """Several DAQ long runs (e.g. two measurement folders) as ONE recording: the files of the first run, then those
+    of the second, ... (segments renumbered 0, 1, 2, ...). The runs must share the rate, the data type and the
+    code -> volt conversion, else the heights would not compare."""
+    parts = [config_from_daq_run(r, channel=channel) for r in run_dirs]
+    if not parts:
+        raise ValueError("no DAQ run folders given")
+    first = parts[0]
+    for p in parts[1:]:
+        a, b = first.recording, p.recording
+        if (a.datatype != b.datatype or not np.isclose(a.rate, b.rate) or not np.isclose(a.volts_per_code, b.volts_per_code)
+                or not np.isclose(first.offset_v, p.offset_v)):
+            raise ValueError(f"cannot merge {b.name} ({b.rate:,.1f} S/s, {b.datatype}, {b.volts_per_code * 1e6:.3f} uV/code, "
+                             f"{p.offset_v:+g} V) with {a.name} ({a.rate:,.1f} S/s, {a.datatype}, "
+                             f"{a.volts_per_code * 1e6:.3f} uV/code, {first.offset_v:+g} V)")
+    if len(parts) == 1:
+        return first
+    meta = dict(first.metadata)
+    for k in ("daq_segment_index", "start_samples"):                 # one entry per file
+        meta[k] = [x for p in parts for x in p.metadata[k]]
+    meta["run_dir"] = [p.metadata["run_dir"] for p in parts]
+    meta["run_of_file"] = [i for i, p in enumerate(parts) for _ in p.recording.files]   # which folder each file is from
+    meta["start_wall"] = [p.metadata.get("start_wall") for p in parts]
+    rec = RecordingConfig(files=[f for p in parts for f in p.recording.files], rate=first.recording.rate,
+                          datatype=first.recording.datatype, volts_per_code=first.recording.volts_per_code,
+                          name=name or " + ".join(p.recording.name for p in parts))
+    return Config(rec, metadata=meta)

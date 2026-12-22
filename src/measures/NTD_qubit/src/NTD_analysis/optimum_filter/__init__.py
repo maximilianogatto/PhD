@@ -3,7 +3,7 @@
     config.py              Config = RecordingConfig + AnalysisConfig + output_dir + metadata   (.jsonc file)
     recording.py           Recording     the whole measurement: its Segments (one continuous file each)
                            Segment       raw codes + rate + code -> volts, stats(), report(); what the steps analyse
-    daq.py                 config_from_daq_run   DAQ long-run folder (manifest.jsonl) -> Config
+    daq.py                 config_from_daq_run(s) DAQ long-run folder(s) (manifest.jsonl) -> Config
     pretrigger.py          PreTrigger    -> Events: where the pulses are (local baseline + k sigma)
     noise_layout_maker.py  NoiseLayout   pulse-free windows -> noise PSD
     peak_layout_maker.py   PeakLayout    isolated, aligned pulses -> template and pulse spectra
@@ -33,7 +33,7 @@ In a notebook:
     of.resolution_from(noise.traces(2000, volts=True))
 """
 from .config import AnalysisConfig, Config, RecordingConfig, scale_from_range, strip_comments, TEMPLATE_PATH
-from .daq import config_from_daq_run
+from .daq import config_from_daq_run, config_from_daq_runs
 from .recording import Recording, Segment, as_segment
 from .pretrigger import PreTrigger, Events, SegmentEvents, local_baseline, local_sigma
 from .noise_layout_maker import NoiseLayout, SegmentNoise, read_lines
@@ -46,7 +46,7 @@ from .pulse_fit import PulseFits, best_of, fit_pulses, fit_segments, fit_window,
 from .plots import plot_events, plot_noise_asd, plot_noise_psd, plot_noise_selection, plot_line_modulation, plot_slow_psd, plot_heights, plot_heights_compare, plot_hist_compare, plot_pretrigger, plot_pulse_fits, plot_peaks, plot_baseline, plot_template_fit, plot_pulse_spectra, plot_filter_composition, plot_padded_template, plot_filtered_events, plot_pulses, plot_pulse_vs_noise, plot_filter, plot_resolution, plot_chi2, plot_truncated_fits, plot_categories, plot_glitch_template
 
 __all__ = ["GlitchTemplate", "auto_classify", "auto_glitches", "build_glitch_template", "classify", "Config", "RecordingConfig", "AnalysisConfig", "scale_from_range", "strip_comments", "TEMPLATE_PATH",
-           "config_from_daq_run",
+           "config_from_daq_run", "config_from_daq_runs",
            "Recording", "Segment", "as_segment", "PreTrigger", "Events", "local_baseline", "local_sigma", "NoiseLayout", "read_lines", "REFERENCES", "LineModulation", "find_lines", "harmonic_of",
            "line_modulation", "modulations", "slow_psd", "PeakLayout", "OptimumFilter", "FilteredStream", "FilterResult", "FilterResults", "StoredResults", "load_results", "save_results", "SegmentEvents", "SegmentNoise", "PulseFits", "best_of", "fit_pulses", "fit_segments", "fit_window", "pulse_model", "seed_crossings", "seed_derivative",
            "plot_events", "plot_noise_asd", "plot_noise_psd", "plot_noise_selection", "plot_line_modulation", "plot_slow_psd", "plot_heights", "plot_heights_compare", "plot_hist_compare", "plot_pretrigger", "plot_pulse_fits", "plot_peaks", "plot_baseline", "plot_template_fit", "plot_pulse_spectra", "plot_filter_composition", "plot_padded_template", "plot_filtered_events", "plot_pulses", "plot_pulse_vs_noise", "plot_filter", "plot_resolution", "plot_chi2", "plot_truncated_fits", "plot_categories", "plot_glitch_template"]

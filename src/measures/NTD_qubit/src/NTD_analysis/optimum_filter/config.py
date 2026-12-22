@@ -42,7 +42,8 @@ TEMPLATE_PATH = Path(__file__).with_name("config_template.jsonc")
 class RecordingConfig:
     """How to READ the data: daq_run + channel (a DAQ long-run folder: the rest comes from its manifest), or files,
     rate, datatype and volts_per_code by hand."""
-    daq_run: Optional[str] = None                   # a DAQ long-run folder (manifest.jsonl), relative to the config
+    daq_run: Union[str, List[str], None] = None     # a DAQ long-run folder (manifest.jsonl), relative to the config,
+                                                    # or a list of folders, merged into one recording in that order
     channel: Optional[str] = None                   # its channel to analyse, e.g. "ai9"
     files: List[str] = field(default_factory=list)  # binary files, one per segment, in time order (relative to the config)
     rate: float = 1.0                               # samples per second
@@ -58,7 +59,8 @@ class AnalysisConfig:
     segments: Segments = field(default_factory=lambda: [0])  # files of recording.files to analyse, each on its own: [0, 1, 2], 3 or "all"
     start_s: float = 0.0                 # analyse from this time in the segment [s]
     stop_s: Optional[float] = None       # ... to this time [s]; None (null) = the end of the segment
-    N: int = 2048                        # window length [samples] for the noise windows AND the template (resolution rate/N)
+    window_ms: Optional[float] = None    # window length [ms] for the noise windows AND the template; sets N from the rate
+    N: int = 2048                        # the same in samples (used when window_ms is not given)
     # ---- pre-trigger
     k: float = 5.0                       # threshold, in units of the noise sigma (height and prominence)
     sigma: str = "std"                   # how sigma is measured: "std" (simple) or "mad" (robust against pulses)
@@ -110,13 +112,14 @@ class Config:
         rec = _section(RecordingConfig, d.get("recording"), path.name, "recording")
         meta = d.get("metadata") or {}
         if rec.daq_run:                                                   # the DAQ manifest says how to read it
-            from .daq import config_from_daq_run
+            from .daq import config_from_daq_runs
             if rec.files:
                 raise ValueError(f"{path.name}: give recording.daq_run or recording.files, not both")
             if not rec.channel:
                 raise ValueError(f"{path.name}: recording.daq_run needs recording.channel (e.g. \"ai9\")")
-            rec.daq_run = os.path.abspath(path.parent / rec.daq_run)
-            daq = config_from_daq_run(rec.daq_run, channel=rec.channel)
+            runs = [os.path.abspath(path.parent / r) for r in ([rec.daq_run] if isinstance(rec.daq_run, str) else rec.daq_run)]
+            rec.daq_run = runs[0] if isinstance(rec.daq_run, str) else runs
+            daq = config_from_daq_runs(runs, channel=rec.channel)
             r = daq.recording
             rec.files, rec.rate, rec.datatype, rec.volts_per_code = r.files, r.rate, r.datatype, r.volts_per_code
             if rec.name == RecordingConfig.name:
@@ -127,7 +130,12 @@ class Config:
                          ([rec.files] if isinstance(rec.files, str) else rec.files)]
         out = d.get("output_dir") or "results"
         out = os.path.abspath(path.parent / out)
-        ana = _section(AnalysisConfig, _flatten(d.get("analysis"), path.name), path.name, "analysis")
+        flat = _flatten(d.get("analysis"), path.name)
+        if "N" in flat and flat.get("window_ms") is not None:
+            raise ValueError(f"{path.name}: give analysis.window_ms or analysis.N, not both")
+        ana = _section(AnalysisConfig, flat, path.name, "analysis")
+        if ana.window_ms is not None:
+            ana.N = int(round(ana.window_ms * 1e-3 * rec.rate))
         dirs = {k: os.path.abspath(path.parent / d[k]) if d.get(k) else os.path.join(out, k.split("_")[0])
                 for k in ("build_dir", "apply_dir")}
         return cls(rec, ana, out, meta, path, **dirs)
@@ -141,11 +149,14 @@ class Config:
         base = path.parent.resolve()
         rec = asdict(self.recording)
         if rec["daq_run"]:                                                # the manifest has the rest
-            rec = dict(daq_run=_rel(rec["daq_run"], base), channel=rec["channel"], name=rec["name"])
+            runs = rec["daq_run"]
+            rec = dict(daq_run=_rel(runs, base) if isinstance(runs, str) else [_rel(r, base) for r in runs], channel=rec["channel"], name=rec["name"])
         else:
             del rec["daq_run"], rec["channel"]
             rec["files"] = [_rel(f, base) for f in self.recording.files]
-        ana = _grouped(asdict(self.analysis))
+        flat = asdict(self.analysis)
+        flat.pop("N" if self.analysis.window_ms is not None else "window_ms")   # one of the two, as it was given
+        ana = _grouped(flat)
         d = dict(recording=rec, analysis=ana, output_dir=_rel(self.output_dir, base), metadata=self.metadata)
         for k in ("build_dir", "apply_dir"):
             if getattr(self, k):
@@ -195,7 +206,7 @@ class Config:
             if x == "all":
                 return list(range(n))
             if isinstance(x, str) and ":" in x:
-                parts = x.split(":")
+                parts = x.strip("[] ").split(":")                          # "[0:20]" works as "0:20"
                 if len(parts) > 3:
                     raise ValueError(f"analysis.segments: {x!r} is not a slice like \"0:10\" or \"0:10:2\"")
                 return list(range(n))[slice(*(int(p) if p.strip() else None for p in parts))]

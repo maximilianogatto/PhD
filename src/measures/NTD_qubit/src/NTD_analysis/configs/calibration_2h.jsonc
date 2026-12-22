@@ -5,13 +5,13 @@
 // Every key and what it does: optimum_filter/config_template.jsonc. Keys left out take their default.
 {
   "recording": {
-    "daq_run": "../../../../../../../data/NTD_Qubit/NTD/calibration_NTD/calibration_test_source_2h",
+    "daq_run": "../../../../../../data/NTD_Qubit/NTD/calibration_NTD/calibration_test_source_2h",
     "channel": "ai9",
     "name": "calibration Usource 2h"
   },
   "analysis": {             // only what differs from the defaults (optimum_filter/config_template.jsonc)
     "segments": "all",
-    "N": 8200,               // filter window [samples] = 328 ms at 25 kS/s
+    "window_ms": 328,        // filter window [ms] = 8200 samples at 25 kS/s
     "n_workers": 8,
     "pretrigger": {"k": 8, "max_width_ms": 30},
     "apply": {"trigger_k": 10}

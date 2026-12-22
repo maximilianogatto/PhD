@@ -36,7 +36,7 @@ def cmd_info(args: argparse.Namespace) -> None:
           f"volts = {cfg.offset_v:+g} + code * {r.volts_per_code:.6g}")
     for f, k in zip(r.files, n):
         print(f"  {Path(f).name}: {k:,} samples = {k / r.rate / 60:.1f} min")
-    print(f"  total {sum(n) / r.rate / 3600:.2f} h; segments {cfg.segment_list()}, N = {cfg.analysis.N}")
+    print(f"  total {sum(n) / r.rate / 3600:.2f} h; segments {cfg.segment_list()}, N = {cfg.analysis.N} samples = {cfg.analysis.N / r.rate * 1e3:g} ms")
     print(f"  build -> {cfg.build_dir}\n  apply -> {cfg.apply_dir}")
     if cfg.metadata:
         print("  metadata: " + ", ".join(f"{k}={v}" for k, v in cfg.metadata.items() if not isinstance(v, (list, dict))))

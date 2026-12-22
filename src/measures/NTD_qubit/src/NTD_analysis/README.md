@@ -97,7 +97,9 @@ silently. Every key, with what it does: [`optimum_filter/config_template.jsonc`]
 (the same file `optimum_filter template` copies).
 
 The `analysis` settings are grouped by the module they belong to: `pretrigger`, `noise`, `template`, `filter` and
-`apply`. The general ones (`segments`, `start_s`, `stop_s`, `N`, `n_workers`, `bins`) sit directly in `analysis`.
+`apply`. The general ones (`segments`, `start_s`, `stop_s`, `window_ms`, `n_workers`, `bins`) sit directly in `analysis`.
+`window_ms` is the filter window (noise windows and template) in milliseconds; it is turned into samples with the
+recording's rate (328 ms at 25 kS/s = 8200 samples). You can give it in samples as `N` instead, but not both.
 Each group is optional, and so is each key inside it: give only what you change. `n_workers` sets how many cores
 every step uses: threads for the pre-trigger, noise and filter, processes for the pulse fits. `null` uses all the
 cores; fewer workers use less memory. A key placed in the wrong group is
@@ -108,13 +110,13 @@ A minimal config ([`configs/calibration_2h.jsonc`](configs/calibration_2h.jsonc)
 ```jsonc
 {
   "recording": {
-    "daq_run": "../../../../../../data/NTD_Qubit/NTD/calibration_NTD/calibration_test_source_2h",
+    "daq_run": "../../../../../data/NTD_Qubit/NTD/calibration_NTD/calibration_test_source_2h",
     "channel": "ai9",
     "name": "calibration Usource 2h"
   },
   "analysis": {
     "segments": "all",
-    "N": 8200,
+    "window_ms": 328,
     "n_workers": 8,
     "pretrigger": {"k": 8, "max_width_ms": 30},
     "apply": {"trigger_k": 10}
@@ -129,7 +131,7 @@ The full config, every setting with its default and a comment, is [`config.json`
 
 ```jsonc
 "analysis": {
-  "segments": "all", "start_s": 0.0, "stop_s": null, "N": 8200, "n_workers": 8, "bins": 150,
+  "segments": "all", "start_s": 0.0, "stop_s": null, "window_ms": 328, "n_workers": 8, "bins": 150,
   "pretrigger": {"k": 8, "sigma": "std", "window_s": 0.5, "distance_s": 0.2, "chunk_s": 100.0,
                  "sigma_window_s": 5.0, "max_width_ms": 30},                   // pretrigger.py
   "noise":      {"margin_before": 1.0, "margin_after": 5.0, "n_std": 1.0, "two_sided": true,
@@ -144,6 +146,14 @@ The full config, every setting with its default and a comment, is [`config.json`
 - `daq_run` + `channel`: a folder written by the USB-6289 driver. The file list, sampling rate, data type and the
   code-to-volt conversion are read from its `manifest.jsonl`, using the card's own calibration. A file the driver
   never closed (after a crash or power cut) is still found.
+- `daq_run` as a list of folders + `channel`: several measurements merged into one recording. The files of the
+  first folder come first, then those of the second, and the segments are numbered 0, 1, 2, ... across all of them.
+  The folders must have the same sampling rate, data type and code-to-volt conversion; otherwise `build` stops with
+  an error naming the difference.
+  ```jsonc
+  "recording": {"daq_run": ["../data/run_monday", "../data/run_tuesday"], "channel": "ai9"}
+  ```
+  `optimum_filter info CONFIG` shows which segment number each file got. In Python: `config_from_daq_runs([a, b], "ai9")`.
 - `files` + `rate` + `datatype` + `volts_per_code`: any raw binary files, for data from another instrument.
 
 **`segments`: which files.** Each form below is a separate value; the results are shown after the arrows.
