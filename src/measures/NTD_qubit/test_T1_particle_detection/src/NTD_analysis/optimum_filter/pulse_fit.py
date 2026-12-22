@@ -301,20 +301,17 @@ class PulseFits:
     def param(self, name: str) -> np.ndarray:
         return self.params[:, PARAMS.index(name)]
 
-    @property
-    def a_n(self) -> np.ndarray:
-        """A_n of Eq. 36 (height / peak factor). Very large when tau_n ~ tau_rise: use `height` instead."""
-        return np.array([p[1] / peak_factor(p[3], p[4]) if np.isfinite(p).all() else np.nan for p in self.params])
-
     def best(self, n: int = 5, min_snr: float = 20.0, max_pileup: int = 0, max_chi2: float = 3.0,
-             max_shape_dev: Optional[float] = None) -> np.ndarray:
+             max_shape_dev: Optional[float] = None, max_amp: Optional[float] = None) -> np.ndarray:
         """Event numbers (into Events) of the n best pulses: converged, no pile-up, amplitude >= min_snr sigma,
         chi2_red <= max_chi2, sorted by shape_rank = max(shape_err, its noise limit ~1/SNR) (best shape first):
         a shape error below the noise limit is only an upper limit, so among those the larger pulse ranks first.
         Ties by SNR, largest first.
         max_shape_dev: also require tau_rise, tau_n and tau_t within this fraction of the median of the good fits (e.g. 0.3):
-        only pulses of the NORMAL shape (for a template: every pulse must be the same s(t) x A)."""
-        good = self.good(min_snr, max_pileup, max_chi2)
+        only pulses of the NORMAL shape (for a template: every pulse must be the same s(t) x A).
+        max_amp: drop pulses with a fitted amplitude above this [codes]: large NTD pulses are compressed at the top
+        (non-linear response), so the model cannot follow their peak and they do not have the template's shape."""
+        good = self.good(min_snr, max_pileup, max_chi2, max_amp)
         if max_shape_dev is not None and good.any():
             tr, tn = self.param("tau_rise"), self.param("tau_n")
             tt = self.param("tau_t")
@@ -324,10 +321,12 @@ class PulseFits:
         order = np.lexsort((-np.nan_to_num(self.snr), np.where(good, self.shape_rank, np.inf)))
         return self.index[order[:min(n, int(good.sum()))]]
 
-    def good(self, min_snr: float = 20.0, max_pileup: int = 0, max_chi2: float = 3.0) -> np.ndarray:
-        """Mask of the usable fits: converged, pile-up <= max_pileup, SNR >= min_snr, chi2_red <= max_chi2."""
+    def good(self, min_snr: float = 20.0, max_pileup: int = 0, max_chi2: float = 3.0,
+             max_amp: Optional[float] = None) -> np.ndarray:
+        """Mask of the usable fits: converged, pile-up <= max_pileup, SNR >= min_snr, chi2_red <= max_chi2,
+        amplitude <= max_amp [codes] (None: no upper cut)."""
         return (self.ok & (self.pileup <= max_pileup) & (self.snr >= min_snr) & np.isfinite(self.shape_err)
-                & (self.chi2_red <= max_chi2))
+                & (self.chi2_red <= max_chi2) & (self.amplitude <= (np.inf if max_amp is None else max_amp)))
 
     def row(self, event: int) -> int:
         """Position in these arrays of event number `event`."""
@@ -482,14 +481,15 @@ def fit_segments(rec: Recording, events: Sequence[Events], segments: Optional[Se
 
 
 def best_of(fits: Sequence[PulseFits], n: int = 10, min_snr: float = 20.0, max_pileup: int = 0,
-            max_chi2: float = 3.0, max_shape_dev: Optional[float] = None) -> Dict[int, np.ndarray]:
+            max_chi2: float = 3.0, max_shape_dev: Optional[float] = None,
+            max_amp: Optional[float] = None) -> Dict[int, np.ndarray]:
     """The n best pulses of SEVERAL segments together, as PulseFits.best ranks them in one: usable fits (see
     PulseFits.good), with max_shape_dev against the median tau_rise / tau_n / tau_t of ALL the segments, sorted by
     shape_rank (shape_err, or its noise limit ~1/SNR when below it), then SNR. Returns {segment: event numbers}, the segments in order (ready for
     PeakLayout.from_segments)."""
     rows = []                                                        # (shape_rank, -snr, segment, event, tr, tn, tt)
     for f in fits:
-        g = f.good(min_snr, max_pileup, max_chi2)
+        g = f.good(min_snr, max_pileup, max_chi2, max_amp)
         rank = f.shape_rank
         for r in np.flatnonzero(g):
             rows.append((float(rank[r]), -float(f.snr[r]), int(f.segment), int(f.index[r]),

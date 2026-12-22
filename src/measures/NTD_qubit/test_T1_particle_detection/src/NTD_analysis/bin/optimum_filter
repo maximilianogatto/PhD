@@ -1,0 +1,10 @@
+#!/usr/bin/env python3
+"""optimum_filter build CONFIG | apply FILTER CONFIG | ...  (python -m optimum_filter, callable from anywhere)"""
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))   # the folder holding the optimum_filter package
+from optimum_filter.__main__ import main
+
+if __name__ == "__main__":      # the pulse fits run in processes, which re-import this file
+    main()

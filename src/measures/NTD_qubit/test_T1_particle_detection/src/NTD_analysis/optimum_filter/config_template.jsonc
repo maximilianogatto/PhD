@@ -1,0 +1,82 @@
+// Configuration of the optimum-filter analysis: JSON with // comments (removed when the file is read).
+//   optimum_filter template my_config.json      copies this file
+//   optimum_filter info  my_config.json         checks it
+//   optimum_filter build my_config.json         the filter            -> build_dir
+//   optimum_filter apply FILTER.npz my_config.json   the filter on the data -> apply_dir
+// Relative paths are relative to THIS file. A key left out takes the value shown here (its default).
+// An unknown key is an error, so a typo does not pass silently.
+{
+  // ---------------------------------------------------------------- the DATA
+  "recording": {
+    // EITHER a DAQ long-run folder (USB-6289 driver): the files, rate, data type and volts are read from its
+    // manifest.jsonl (with the card's calibration)
+    "daq_run": "../../../../../../data/NTD_Qubit/NTD/calibration_NTD/calibration_test_source_2h",
+    "channel": "ai9",
+    "name": "calibration Usource 2h",    // label for printouts and plots
+
+    // OR any binary files by hand (then leave daq_run and channel out):
+    // "files": ["data/hour_0.bin", "data/hour_1.bin"],   // one per segment, in time order
+    // "rate": 25000.0,                   // samples per second
+    // "datatype": "<u4",                 // numpy dtype: <u4 uint32, <u2 uint16, <i2 int16, <f4 float32 (volts)
+    // "volts_per_code": 1.6e-05,         // volts per code step (1.0 if the data are already in volts)
+  },
+
+  // ---------------------------------------------------------------- the ANALYSIS
+  // Grouped by the module each setting belongs to. Every key is optional (left out: the value shown here, its
+  // default); a minimal config gives only what it changes. Settings may also be given flat, directly in "analysis".
+  "analysis": {
+    // general
+    "segments": "all",                 // the files: "all", 3, a slice "0:10" (as Python: files 0..9), "::2", "-3:",
+                                       // or a list of numbers and slices: [0, "5:8"]. build takes the template and the
+                                       // noise from all of them; apply filters each one on its own
+    "start_s": 0.0,                    // analyse each segment from this time [s] ...
+    "stop_s": null,                    // ... to this time [s]; null = to its end (e.g. 600 for a quick test)
+    "N": 8200,                         // filter window [samples] (8200 = 328 ms at 25 kS/s): noise windows and template
+    "n_workers": 8,                    // parallel workers for every step; null = all the cores (memory grows with it)
+    "bins": 150,                       // histogram bins (log-spaced) of the figures
+
+    "pretrigger": {                    // pretrigger.py: where the pulses are, on the raw signal
+      "k": 8,                          // threshold, in units of the local noise sigma
+      "sigma": "std",                  // how sigma is measured: "std" or "mad" (robust against pulses)
+      "window_s": 0.5,                 // local-baseline block [s]: long compared with a pulse, short compared with the drift
+      "distance_s": 0.2,               // minimum time between two triggers [s]; of two closer ones the larger is kept
+      "chunk_s": 100.0,                // the data are processed in chunks of this length [s]: sets the memory used
+      "sigma_window_s": 5.0,           // local sigma over this span [s]; null: one sigma per chunk
+      "max_width_ms": 30               // drop triggers wider than this [ms] (slow noise humps); null: no cut
+    },
+
+    "noise": {                         // noise_layout_maker.py: pulse-free windows -> noise spectrum
+      "margin_before": 1.0,            // kept clear before every pulse, in units of its width
+      "margin_after": 5.0,             // kept clear after every pulse, in units of its width (the tail is slow)
+      "n_std": 1.0,                    // keep windows whose rms is within mean +- n_std x std of all the windows
+      "two_sided": true,               // false: drop only the noisy windows (rms > mean + n_std x std)
+      "references": {"mains": 50.0, "pulse tube": 1.4}   // known sources [Hz], to name the lines of the noise
+    },
+
+    "template": {                      // pulse_fit.py + peak_layout_maker.py: the best fitted pulses of all the segments
+      "min_snr": 20,                   // fit only events >= this x their local sigma (template candidates)
+      "n_best": 10,                    // pulses averaged into the template
+      "max_shape_dev": 0.3,            // drop fits whose rise/decay times differ more than 30 % from the median; null: keep
+      "refine": 3                      // passes of re-alignment of the pulses on the template
+    },
+
+    "filter": {                        // optimum_filter.py: template + noise -> filter
+      "info_fraction": 0.999,          // filter band: the frequencies holding this fraction of the signal-to-noise
+      "n_noise_check": 3000            // noise windows used to measure the resolution
+    },
+
+    "apply": {                         // optimum_filter.py (apply): the filter on the data
+      "trigger_k": 10                  // triggers ON THE FILTERED SIGNAL: threshold in units of its local noise
+    }
+  },
+
+  // ---------------------------------------------------------------- where the results go
+  "output_dir": "results/calibration_2h",            // base folder of the two below
+  "build_dir": "results/filters/calibration_2h",     // build: filter.npz, build.log, figures (default <output_dir>/build)
+  "apply_dir": "results/calibration_2h/apply",       // apply: results.h5, apply.log, figures (default <output_dir>/apply)
+
+  // ---------------------------------------------------------------- free notes, kept with the results
+  "metadata": {
+    "notes": "U source on the NTD, 2 h test"
+  }
+}

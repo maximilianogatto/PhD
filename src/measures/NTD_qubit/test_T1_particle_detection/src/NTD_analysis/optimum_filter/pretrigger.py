@@ -111,11 +111,6 @@ class Events:
     def times_s(self) -> np.ndarray:
         return self.peaks / self.rate
 
-    def between(self, start_s: float, stop_s: float) -> Events:
-        """Only the events with start_s <= time < stop_s [s, from the start of the segment]."""
-        t = self.times_s
-        return self.select((t >= start_s) & (t < stop_s))
-
     def select(self, mask: np.ndarray) -> Events:
         """A new Events with only the pulses where mask is True (e.g. events.select(events.heights > 1000))."""
         m = np.asarray(mask)
@@ -197,7 +192,7 @@ class Events:
 
     @classmethod
     def load(cls, path: Union[str, Path]) -> Events:
-        """Events saved with save() (also reads the events.npz written by `python -m optimum_filter run`)."""
+        """Events saved with save() (also reads the events.npz written by `optimum_filter build`)."""
         d = np.load(Path(path).with_suffix(".npz"))
         params = json.loads(str(d["params"])) if "params" in d else {}
         extra = {k: d[k] for k in ("false_peaks", "false_heights", "chunks") if k in d}      # older files lack them
@@ -253,6 +248,36 @@ class SegmentEvents(List[Events]):
         rows.sort(key=lambda r: -r[0])
         return [(s, p) for _, s, p in rows[:n]]
 
+    def save(self, path: Union[str, Path]) -> Path:
+        """All the segments' events in ONE file (.npz): each Events as Events.save stores it, its arrays prefixed by
+        its segment ("s7_peaks", ...), and the list of segments. Load it back with SegmentEvents.load(path)."""
+        path = Path(path).with_suffix(".npz")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        arrays: Dict[str, Any] = {"segments": np.array(self.segments, dtype=np.int64)}
+        for s, e in zip(self.segments, self):
+            for k in ("peaks", "heights", "widths", "left", "right", "sigma", "false_peaks", "false_heights", "chunks"):
+                arrays[f"s{s}_{k}"] = getattr(e, k)
+            arrays[f"s{s}_rate"], arrays[f"s{s}_n_false"] = e.rate, e.n_false
+            arrays[f"s{s}_params"] = json.dumps(e.params)
+        np.savez(path, **arrays)
+        print(f"[{WHO}] saved {path.name}: {self.n_events} events of {len(self)} segments")
+        return path
+
+    @classmethod
+    def load(cls, path: Union[str, Path]) -> SegmentEvents:
+        """The events written by SegmentEvents.save."""
+        d = np.load(Path(path).with_suffix(".npz"))
+        segs = [int(s) for s in d["segments"]]
+        out = []
+        for s in segs:
+            g = lambda k: d[f"s{s}_{k}"]
+            out.append(Events(g("peaks").astype(np.int64), g("heights"), g("widths"), g("left"), g("right"),
+                              g("sigma"), float(g("rate")), int(g("n_false")), json.loads(str(g("params"))),
+                              g("false_peaks").astype(np.int64), g("false_heights"), g("chunks")))
+        ev = cls(out, segs)
+        print(f"[{WHO}] loaded {Path(path).name}: {ev.n_events} events of {len(ev)} segments")
+        return ev
+
     def report(self) -> None:
         print(f"[{WHO}] {self.n_events} events in {len(self)} segments; per segment: "
               + ", ".join(f"{s}: {len(e)}" for s, e in zip(self.segments, self)))
@@ -273,6 +298,20 @@ def segments_of(rec: Recording, events: Sequence[Events], segments: Optional[Seq
     if len(out) != len(events):
         raise ValueError(f"{len(events)} Events for {len(out)} segments: one Events per segment")
     return out
+
+
+def _by_distance(peaks: np.ndarray, heights: np.ndarray, distance: int) -> np.ndarray:
+    """Which peaks to keep so that none is closer than `distance` samples to a higher kept one (scipy find_peaks'
+    distance rule, applied after other cuts). peaks sorted."""
+    keep = np.ones(len(peaks), dtype=bool)
+    if distance <= 1:
+        return keep
+    for i in np.argsort(-heights, kind="stable"):
+        if keep[i]:
+            j0, j1 = np.searchsorted(peaks, [peaks[i] - distance + 1, peaks[i] + distance])
+            keep[j0:j1] = False
+            keep[i] = True
+    return keep
 
 
 class PreTrigger:
@@ -296,7 +335,7 @@ class PreTrigger:
     n_workers   chunks processed in parallel (threads); None = all the CPU cores. Memory ~ n_workers * one chunk
     """
 
-    def __init__(self, k: float = 5, distance_s: float = 0.2, window_s: float = 0.5, rel_height: float = 1 / np.sqrt(2), sigma: str = "std", chunk_s: float = 300, n_workers: Optional[int] = 4, sigma_window_s: Optional[float] = 5.0, sigma_block_s: Optional[float] = 0.5, max_width_ms: Optional[float] = 15.0, verbose: bool = True) -> None:
+    def __init__(self, k: float = 5, distance_s: float = 0.2, window_s: float = 0.5, rel_height: float = 1 / np.sqrt(2), sigma: str = "std", chunk_s: float = 100, n_workers: Optional[int] = 4, sigma_window_s: Optional[float] = 5.0, sigma_block_s: Optional[float] = 0.5, max_width_ms: Optional[float] = 15.0, verbose: bool = True) -> None:
         if sigma not in ("std", "mad"):
             raise ValueError("sigma must be 'std' or 'mad'")
         self.k, self.distance_s, self.window_s = k, distance_s, window_s
@@ -314,28 +353,38 @@ class PreTrigger:
     def _chunk(self, rec: Segment, c0: int, c1: int, pad: int, distance: int) -> Tuple[Dict[str, np.ndarray], float]:
         """Search one chunk [c0, c1) (read with `pad` extra samples on each side). Returns its events and mirror
         triggers (false_peaks, false_heights) and its sigma. Runs in a worker thread: it only reads `rec`."""
-        lo, hi = max(0, c0 - pad), min(rec.n_samples, c1 + pad)
+        lo, hi = self._bounds_read(rec, c0, c1, pad)
         x = rec.window(lo, hi - lo)                                       # codes, float64
         r = x - local_baseline(x, rec.rate, self.window_s)
         del x
         sigma = self._sigma(r)                                            # of the whole chunk (kept in Events.chunks)
         sig = (local_sigma(r, rec.rate, self.sigma_window_s, self.sigma_method, self.sigma_block_s) if self.sigma_window_s    # per sample, or one value
                else np.full(len(r), sigma))
-        kw = dict(height=self.k * sig, prominence=self.k * sig, distance=distance)
+        ks = self.k * sig
+        del sig                                                           # ~7 chunk-size float64 arrays at the peak
+        max_w = None if self.max_width_ms is None else self.max_width_ms * 1e-3 * rec.rate
 
-        pk, _ = find_peaks(r, **kw)
-        pk = pk[(pk + lo >= c0) & (pk + lo < c1)]                         # keep only this chunk's own peaks
-        w, _, left, right = peak_widths(r, pk, rel_height=self.rel_height) if len(pk) else (np.zeros(0),) * 4
-        if self.max_width_ms is not None and len(pk):                     # shape cut: slow humps are not pulses
-            ok = w <= self.max_width_ms * 1e-3 * rec.rate
-            pk, w, left, right = pk[ok], w[ok], left[ok], right[ok]
+        def search(y: np.ndarray) -> Tuple[np.ndarray, Tuple[np.ndarray, ...]]:
+            """peaks of y above k sigma, the width cut BEFORE the minimum distance: a wide hump must not hide a
+            real pulse next to it by winning the distance contest and then failing the width cut"""
+            p, _ = find_peaks(y, height=ks, prominence=ks)
+            wd = peak_widths(y, p, rel_height=self.rel_height) if len(p) else (np.zeros(0),) * 4
+            if max_w is not None and len(p):                              # shape cut: slow humps are not pulses
+                wide = wd[0] > max_w
+                ok = ~wide                                                # and the noise riding on a hump is the hump
+                for a, b in zip(wd[2][wide], wd[3][wide]):
+                    ok &= (p < a) | (p > b)
+                p, wd = p[ok], tuple(a[ok] for a in wd)
+            ok = _by_distance(p, y[p], distance)
+            p, wd = p[ok], tuple(a[ok] for a in wd)
+            own = (p + lo >= c0) & (p + lo < c1)                          # keep only this chunk's own peaks
+            return p[own], tuple(a[own] for a in wd)
+
+        pk, (w, _, left, right) = search(r)
         found = dict(peaks=pk + lo, heights=r[pk], widths=w, left=left + lo, right=right + lo,
-                     sigma=sig[pk])
+                     sigma=ks[pk] / self.k)
 
-        neg, _ = find_peaks(-r, **kw)                                     # mirror: pure noise triggers
-        neg = neg[(neg + lo >= c0) & (neg + lo < c1)]
-        if self.max_width_ms is not None and len(neg):                    # same cut, so the noise estimate compares
-            neg = neg[peak_widths(-r, neg, rel_height=self.rel_height)[0] <= self.max_width_ms * 1e-3 * rec.rate]
+        neg, _ = search(-r)                                               # mirror: pure noise triggers, same cuts
         found["false_peaks"], found["false_heights"] = neg + lo, -r[neg]
         return found, sigma
 
@@ -363,25 +412,41 @@ class PreTrigger:
             return out
         return self._run_one(rec, start_s, stop_s)
 
-    def _run_one(self, rec: Segment, start_s: float, stop_s: Optional[float]) -> Events:
-        rate = rec.rate
+    @staticmethod
+    def _bounds_read(rec: Segment, c0: int, c1: int, pad: int) -> Tuple[int, int]:
+        """The samples read for chunk [c0, c1): the chunk with `pad` on each side, inside the segment."""
+        return max(0, c0 - pad), min(rec.n_samples, c1 + pad)
+
+    def _plan(self, rec: Segment, start_s: float, stop_s: Optional[float]) -> Tuple[List[Tuple[int, int]], int, int]:
+        """The chunks [(c0, c1), ...] of the search, the padding and the minimum distance, in samples."""
         start = rec.s2n(start_s)
         stop = rec.n_samples if stop_s is None else min(rec.n_samples, rec.s2n(stop_s))
         chunk = rec.s2n(self.chunk_s)
         pad = rec.s2n(max(2 * self.window_s, 2 * self.distance_s, 1.0))     # context read on each side of a chunk
         distance = max(1, rec.s2n(self.distance_s))
-        bounds = [(c0, min(c0 + chunk, stop)) for c0 in range(start, stop, chunk)]
+        return [(c0, min(c0 + chunk, stop)) for c0 in range(start, stop, chunk)], pad, distance
+
+    def _run_one(self, rec: Segment, start_s: float, stop_s: Optional[float]) -> Events:
+        rate = rec.rate
+        bounds, pad, distance = self._plan(rec, start_s, stop_s)
+        start, stop = (bounds[0][0], bounds[-1][1]) if bounds else (0, 0)
+        chunk = rec.s2n(self.chunk_s)
         workers = min(self.n_workers, len(bounds))
 
         log(WHO, f"{rec.name}: searching {(stop - start) / rate / 60:.1f} min in {len(bounds)} chunks of "
                  f"{self.chunk_s:g} s on {workers} thread(s) (k = {self.k}, sigma = {self.sigma_method}, "
                  f"baseline blocks {self.window_s:g} s, min distance {self.distance_s:g} s)", self.verbose)
-        log(WHO, f"  each chunk holds ~{(chunk + 2 * pad) * 8 * 3 / 1e6:.0f} MB of float64 "
-                 f"(signal, baseline, residual); {workers} at a time", self.verbose)
+        log(WHO, f"  each chunk needs ~{(chunk + 2 * pad) * 8 * 7 / 1e6:.0f} MB at its peak (float64 signal, "
+                 f"baseline, residual, sigma, peak search; measured); {workers} at a time", self.verbose)
 
         with Step(WHO, "pre-trigger over the whole range", self.verbose):
             results = thread_map(lambda b: self._chunk(rec, b[0], b[1], pad, distance), bounds, workers)
+        return self._events(rec, bounds, results, pad)
 
+    def _events(self, rec: Segment, bounds: Sequence[Tuple[int, int]],
+                results: Sequence[Tuple[Dict[str, np.ndarray], float]], pad: int) -> Events:
+        """The Events of a segment from the results of its chunks."""
+        rate = rec.rate
         keys = ("peaks", "heights", "widths", "left", "right", "sigma", "false_peaks", "false_heights")
         cat = {k: np.concatenate([f[k] for f, _ in results]) if results else np.zeros(0) for k in keys}
         chunks = np.array([(c0, c1, sg) for (c0, c1), (_, sg) in zip(bounds, results)], dtype=np.float64).reshape(-1, 3)

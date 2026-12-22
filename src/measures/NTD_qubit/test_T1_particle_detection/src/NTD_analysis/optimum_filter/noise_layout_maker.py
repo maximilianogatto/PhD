@@ -135,9 +135,11 @@ class NoiseLayout:
         order = np.argsort(ev.peaks)                                            # time order: neighbours are neighbours
         left, right, width = ev.left[order], ev.right[order], ev.widths[order]
         before, after = self.margin_before * width, self.margin_after * width     # samples, one per pulse
-        start = np.concatenate([[0], np.ceil(right + after)]).astype(np.int64)
-        stop = np.concatenate([np.floor(left - before), [seg.n_samples]]).astype(np.int64)
-        return start, np.minimum(stop, seg.n_samples)
+        # only where the pre-trigger searched (start_s / stop_s): an unsearched stretch is not known to be pulse-free
+        lo, hi = (0, seg.n_samples) if len(ev.chunks) == 0 else (int(ev.chunks[0, 0]), int(ev.chunks[-1, 1]))
+        start = np.concatenate([[lo], np.ceil(right + after)]).astype(np.int64)
+        stop = np.concatenate([np.floor(left - before), [hi]]).astype(np.int64)
+        return start, np.minimum(stop, hi)
 
     def _read(self, starts: np.ndarray) -> np.ndarray:
         """The windows at these starts, shape (len(starts), nsl), float64 codes."""
@@ -246,16 +248,16 @@ class NoiseLayout:
                       applied to unwindowed data. Strong lines and the 1/f leak into the pulse band (here +10..35 %
                       at 30-400 Hz); built with `psd` the filter expects that band quieter than it is, and both its
                       resolution and its expected sigma come out wrong (measured 1.135 mV vs 0.948 expected, with
-                      psd_filter 1.075 vs 1.083). The CLI and the quickstart now give the filter psd_tukey (below);
-                      psd_filter is the alternative if the filter should see the noise unwindowed.
+                      psd_filter 1.075 vs 1.083). USED BY the CLI (python -m optimum_filter) and the quickstart:
+                      OptimumFilter(template, noise.psd_filter, rate).
           psd_tukey   TUKEY window with r = tukey_r (0.5), the recipe of the thesis (4.2.3, Eq. 4.12): the taper takes
                       each empty baseline smoothly to zero at both ends, so the periodic extension of the DFT has no
                       jump (the convolution theorem then applies), then N(w_k) = <n_i(w_k) n_i*(w_k)>_i. Normalised by
                       the window power, so it is a true PSD in V^2/Hz like the others and can be compared with them.
                       It is a compromise between the two: less leakage than rectangular, more power kept than Hann.
-                      USED BY the CLI (python -m optimum_filter) and the quickstart in __init__:
-                      OptimumFilter(template, noise.psd_tukey, rate). Compare sigma_theory with sigma_measured
-                      (resolution_from) against the same numbers with psd_filter if in doubt.
+                      Not for the filter: it is applied to unwindowed data, so a filter built on psd_tukey expects
+                      less noise than there is. Measured (calibration 2 h, segment 0, same windows): psd_tukey
+                      sigma_theory 1088 uV, measured 1473; psd_filter 1301 uV, measured 1334 (10 % better).
         """
         self._psd_n = n
         idx = np.arange(len(self.starts)) if n is None or n >= len(self.starts) \
@@ -275,11 +277,14 @@ class NoiseLayout:
             for s in sums:                                                      # in batch order: same as one worker
                 acc = acc + s
             count = len(idx)
+            if count == 0:                                                  # a short segment: NaN, skipped by the averages
+                log(WHO, f"segment {self.seg.index}: no noise window, its PSD is NaN", True)
+                count = np.nan
             self.freq, self.psd = np.fft.rfftfreq(self.nsl, 1 / rate), acc[0] / count
             self.psd_filter = acc[1] / count
             self.psd_tukey = acc[2] / count
             st.arrays(self.freq, self.psd, self.psd_filter, self.psd_tukey)
-        self.n_psd = count
+        self.n_psd = 0 if not np.isfinite(count) else int(count)
         self.report_psd()
         if self.plot:
             import matplotlib.pyplot as plt
@@ -518,20 +523,27 @@ class SegmentNoise(List[NoiseLayout]):
         """Noise windows averaged in every segment."""
         return np.array([nz.n_psd for nz in self])
 
+    def _average(self, name: str) -> np.ndarray:
+        """the window-weighted average over the segments that have noise windows (one without any is NaN)"""
+        use = [nz for nz in self if nz.n_psd > 0]
+        if not use:
+            raise ValueError("no segment has a noise window: no noise spectrum")
+        return np.average([getattr(nz, name) for nz in use], axis=0, weights=[nz.n_psd for nz in use])
+
     @property
     def psd(self) -> np.ndarray:
         """Average PSD (Hann window: to look at the noise) [V^2/Hz]."""
-        return np.average([nz.psd for nz in self], axis=0, weights=self.n_windows)
+        return self._average("psd")
 
     @property
     def psd_filter(self) -> np.ndarray:
-        """Average PSD as the filter sees it (no window) [V^2/Hz]; psd_tukey is the one the CLI gives the filter."""
-        return np.average([nz.psd_filter for nz in self], axis=0, weights=self.n_windows)
+        """Average PSD as the filter sees it (no window) [V^2/Hz]: the one to build the filter with."""
+        return self._average("psd_filter")
 
     @property
     def psd_tukey(self) -> np.ndarray:
         """Average PSD with the Tukey window of the thesis (4.2.3, r = 0.5) [V^2/Hz]."""
-        return np.average([nz.psd_tukey for nz in self], axis=0, weights=self.n_windows)
+        return self._average("psd_tukey")
 
     def stability(self, f_lo: float = 1.0, f_hi: float = 3000.0, of: Any = None) -> np.ndarray:
         """Each segment's noise relative to the day's average. 1 = the same; 1.05 = 5 % more noise (in amplitude).

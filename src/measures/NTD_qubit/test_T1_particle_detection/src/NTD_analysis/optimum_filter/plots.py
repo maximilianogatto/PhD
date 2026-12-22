@@ -237,6 +237,30 @@ def plot_filter(of: OptimumFilter, ax: Optional[Sequence[Axes]] = None, **kw: An
     return ax
 
 
+def plot_resolution(of: OptimumFilter, ax: Optional[Axes] = None, bins: int = 80, **kw: Any) -> Axes:
+    """The thesis's 'random sampling' (Fig. 4.20): the filter amplitude read at the middle sample of many EMPTY windows
+    (what OptimumFilter.resolution_from keeps in of.noise_amplitudes), as a histogram with its Gaussian fit.
+    The std is the baseline resolution; the dashed line is the theory (sigma_theory) it should match.
+    **kw: style of the histogram."""
+    a = of.noise_amplitudes
+    if a is None:
+        raise ValueError("call of.resolution_from(noise_windows) first: it keeps the amplitudes this plots")
+    a = np.asarray(a, dtype=float) * 1e3                              # mV
+    mu, sd = float(a.mean()), float(a.std())
+    if ax is None:
+        _, ax = plt.subplots(figsize=(9.5, 4))
+    ax.hist(a, bins=bins, density=True, **_style(dict(color="tab:blue", alpha=0.6, label=f"{len(a):,} empty windows"), kw))
+    x = np.linspace(a.min(), a.max(), 400)
+    ax.plot(x, np.exp(-0.5 * ((x - mu) / sd) ** 2) / (sd * np.sqrt(2 * np.pi)), "k", lw=1,
+            label=f"Gaussian: mean {mu:+.2f} mV, $\\sigma$ = {sd:.3f} mV")
+    th = of.sigma_theory * 1e3
+    ax.plot(x, np.exp(-0.5 * (x / th) ** 2) / (th * np.sqrt(2 * np.pi)), "r--", lw=1, label=f"theory $\\sigma$ = {th:.3f} mV")
+    ax.set_xlabel("filter amplitude at the middle sample [mV]"); ax.set_ylabel("density")
+    ax.legend(loc="upper left", bbox_to_anchor=(1.02, 1), borderaxespad=0, fontsize=8)   # outside: the histogram stays clear
+    ax.set_title("baseline resolution: random sampling")
+    return ax
+
+
 def plot_line_modulation(mods: Sequence[LineModulation], references: Optional[Dict[str, float]] = None,
                          ax: Optional[Axes] = None, **kw: Any) -> Axes:
     """Envelope spectrum of each line (how its amplitude changes in time), with the slow references and their
@@ -287,7 +311,8 @@ def plot_slow_psd(freq: np.ndarray, psd: np.ndarray, references: Optional[Dict[s
 def plot_heights(events: Union[Events, Sequence[Events]], rec: Optional[Union[SegmentLike, Recording]] = None,
                  bins: Union[int, Sequence[float]] = 60,
                  mirror: bool = True, threshold: bool = True, ax: Optional[Axes] = None,
-                 range_mv: Optional[Tuple[float, float]] = None, **kw: Any) -> Axes:
+                 range_mv: Optional[Tuple[float, float]] = None, xscale: str = "log", yscale: str = "log",
+                 return_data: bool = False, **kw: Any) -> Union[Axes, Tuple[Axes, Dict[str, Any]]]:
     """Histogram of the pre-trigger heights, with LOG bins and log axes (the heights span decades; linear bins put
     almost everything in the first one). In mV if `rec` is given, else in codes.
 
@@ -297,7 +322,9 @@ def plot_heights(events: Union[Events, Sequence[Events]], rec: Optional[Union[Se
     mirror=True also draws the depth of the MIRROR triggers (the same search on the inverted signal: pure noise,
     since pulses only go up). Where the two histograms overlap, the events are as large as noise excursions:
     probably noise triggers. Real pulses are where the events go on and the mirror has stopped.
-    The dashed line is the median threshold k * sigma (threshold=False: not drawn).
+    The dashed line is the median threshold k * sigma; the grey band spans the lowest to the highest threshold of
+    the events (sigma follows the noise, so events left of the line passed their own lower threshold).
+    threshold=False: neither is drawn.
 
     To compare two data sets on one plot, give both the SAME bin edges and the same axes:
         edges = np.geomspace(30, 3000, 50)                     # in mV (or codes without rec)
@@ -306,11 +333,23 @@ def plot_heights(events: Union[Events, Sequence[Events]], rec: Optional[Union[Se
                      histtype="step", lw=2, color="tab:red", label="source")
     range_mv: (from, to) only the heights in this range, e.g. (20, 500) for 20..500 mV (codes without rec); an int
     `bins` is then spread over that range, and the counts in the legend are of the events inside it.
+    xscale: "log" (default: log-spaced bins) or "linear" (equal-width bins, from 0 or from range_mv[0]).
+    yscale: "log" (default) or "linear". Independent: e.g. xscale="linear", yscale="log" for a linear voltage axis
+    with log counts. Explicit `bins` edges are used as given whatever xscale.
     **kw: style of the events histogram (color, alpha, histtype, lw, label, ...). Returns the Axes: change the
     title, labels, limits... on it.
+    return_data=True: returns (ax, data) instead, data a dict with, in mV (codes without rec):
+        "heights"        the heights that went into the histogram (inside range_mv), sorted
+        "edges"          the bin edges (len n+1);  "centres": the bin centres (geometric for log bins)
+        "counts"         events per bin (len n);   "mirror_counts": the mirror histogram (None if mirror=False)
+        "unit"           "mV" or "codes"
+    e.g. the two highest bins:  i = np.argsort(d["counts"])[-2:];  abs(np.diff(d["centres"][i]))
     Optimum-filter amplitudes: the same plot with dataclasses.replace(events, heights=amplitudes / volts_per_code)."""
     from .pretrigger import Events as _Events
     from .recording import Recording as _Rec, as_segment
+    for name, val in (("xscale", xscale), ("yscale", yscale)):
+        if val not in ("log", "linear"):
+            raise ValueError(f"{name} must be 'log' or 'linear', not {val!r}")
     n_seg = 1
     if isinstance(events, (list, tuple)):                         # several segments: one histogram of all of them
         n_seg = len(events)
@@ -327,24 +366,349 @@ def plot_heights(events: Union[Events, Sequence[Events]], rec: Optional[Union[Se
         h, neg = h[(h >= lo_r) & (h <= hi_r)], neg[(neg >= lo_r) & (neg <= hi_r)]
     both = np.r_[h, neg]
     if len(both) == 0:
-        ax.set_title("no events" + (f" in {range_mv[0]:g}..{range_mv[1]:g} {unit}" if range_mv else "")); return ax
-    lo_e, hi_e = (max(lo_r, 1e-12), hi_r) if range_mv is not None else (both.min(), both.max() * 1.001)
-    edges = (np.geomspace(lo_e, hi_e, bins + 1) if isinstance(bins, (int, np.integer))
-             else np.asarray(bins, dtype=float))
-    ax.hist(h, list(edges), **_style(dict(color="tab:blue", label=f"{len(h):,} events"), kw, Patch))
+        ax.set_title("no events" + (f" in {range_mv[0]:g}..{range_mv[1]:g} {unit}" if range_mv else ""))
+        empty = dict(heights=h, edges=np.zeros(0), centres=np.zeros(0), counts=np.zeros(0, int),
+                     mirror_counts=None, unit=unit)
+        return (ax, empty) if return_data else ax
+    if xscale == "log":
+        lo_e, hi_e = (max(lo_r, 1e-12), hi_r) if range_mv is not None else (both.min(), both.max() * 1.001)
+    else:
+        lo_e, hi_e = (lo_r, hi_r) if range_mv is not None else (0.0, both.max() * 1.001)
+    edges = ((np.geomspace if xscale == "log" else np.linspace)(lo_e, hi_e, int(bins) + 1)
+             if isinstance(bins, (int, np.integer)) else np.asarray(bins, dtype=float))
+    counts = ax.hist(h, list(edges), **_style(dict(color="tab:blue", label=f"{len(h):,} events"), kw, Patch))[0]
+    mirror_counts = None
     if mirror and len(neg):
-        ax.hist(neg, list(edges), histtype="step", color="0.3", lw=1.3,
-                label=f"{len(neg):,} mirror triggers (noise)")
+        mirror_counts = ax.hist(neg, list(edges), histtype="step", color="0.3", lw=1.3,
+                label=f"{len(neg):,} mirror triggers (noise)")[0].astype(int)
     if threshold and len(events.sigma):
-        thr = float(events.params.get("k", np.nan)) * float(np.median(events.sigma)) * scale
+        thrs = float(events.params.get("k", np.nan)) * np.asarray(events.sigma, dtype=float) * scale
+        thr = float(np.median(thrs))
+        ax.axvspan(thrs.min(), thrs.max(), color="0.5", alpha=0.15, lw=0,
+                   label=f"thresholds of the events {thrs.min():,.1f}..{thrs.max():,.1f} {unit}")
         ax.axvline(thr, color="k", ls="--", lw=1, label=f"threshold k sigma = {thr:,.1f} {unit} (median)")
-    ax.set_xscale("log"); ax.set_yscale("log")
-    if range_mv is not None:
+    ax.set_xscale(xscale); ax.set_yscale(yscale)
+    if range_mv is not None or xscale == "linear":
         ax.set_xlim(lo_e, hi_e)
     ax.set_xlabel(f"height above the local baseline [{unit}]"); ax.set_ylabel("events per bin")
     ax.set_title((src.name + ": " if src is not None else "") + "pre-trigger heights"
                  + (f", {n_seg} segments" if n_seg > 1 else "")); ax.legend(fontsize=8)
-    return ax
+    if not return_data:
+        return ax
+    centres = (np.sqrt(edges[:-1] * edges[1:]) if np.all(edges > 0) and xscale == "log"
+               else 0.5 * (edges[:-1] + edges[1:]))
+    return ax, dict(heights=np.sort(h), edges=edges, centres=centres, counts=np.asarray(counts).astype(int),
+                    mirror_counts=mirror_counts, unit=unit)
+
+
+def _heights_mv(ev: Any, rec: Any) -> Tuple[np.ndarray, float]:
+    """All the heights of one measurement in mV (positive and finite) and its hours of data."""
+    from .recording import Recording as _Rec, as_segment
+    from .pretrigger import SegmentEvents as _SE
+    evl = list(ev) if isinstance(ev, (list, tuple)) else [ev]
+    if isinstance(rec, _Rec):
+        segs = list(ev.segments) if isinstance(ev, _SE) else list(rec.segments)[:len(evl)]
+        vpc, dur = rec.volts_per_code, sum(rec.segment(s).duration_s for s in segs)
+    else:
+        sg = as_segment(rec)
+        vpc, dur = sg.volts_per_code, sg.duration_s * len(evl)
+    h = np.concatenate([np.asarray(e.heights, dtype=float) for e in evl]) * vpc * 1e3 if evl else np.zeros(0)
+    return h[np.isfinite(h) & (h > 0)], dur / 3600
+
+
+def plot_hist_compare(events: Sequence[Any], recs: Sequence[Union[SegmentLike, Recording]],
+                      labels: Optional[Sequence[str]] = None, bins: Union[int, Sequence[float]] = 150,
+                      range_mv: Optional[Tuple[float, float]] = None, density: bool = False,
+                      reference: Optional[Union[int, str]] = None, lower: str = "ratio",
+                      colors: Optional[Sequence[str]] = None, axes: Optional[Sequence[Axes]] = None,
+                      legend_outside: bool = True, x_scale: str = "log", y_scale: str = "log",
+                      per_hour: bool = False, **kw: Any) -> Sequence[Axes]:
+    """plot_heights for SEVERAL measurements on one plot: the histogram of the heights (plt.hist, step outlines, log
+    bins, log axes), one per measurement, with the SAME bins, so they compare bin by bin.
+
+        plot_hist_compare(events, recordings, labels=["free", "source", "source + pulses"], reference="free")
+        plot_hist_compare(triggers_of, recordings, labels=..., density=True)            # normalized
+
+    events: one SegmentEvents per measurement (pretrigger.run(rec), or res.triggers() for the filtered heights);
+    recs: the matching Recordings.
+    bins: number of log-spaced bins over the range (as plot_heights), or the bin edges [mV].
+    range_mv: (from, to) [mV]; None: from the smallest to the largest height of all the measurements.
+    density: plt.hist's flag. False: counts per bin. True: each histogram divided by its number of events AND by
+        the bin width, so its area is 1 (units 1/mV): the measurements compare by shape whatever their numbers of
+        events. With log bins the width grows with the height, so the curves fall more steeply than the counts.
+    reference: the measurement the others are compared with (its label or index): drawn black, dashed, and a
+        lower panel shows, bin by bin,
+        lower="ratio": measurement / reference (1: the same), or
+        lower="difference": measurement - reference (0: the same), in the units of the top panel.
+        Error bars: Poisson, sqrt(n) of the counts of both.
+    legend_outside: True (default): the legends to the RIGHT of the plots, never over the data; False: inside.
+    per_hour: True: counts divided by the hours of data of each measurement (events per bin per hour), so runs of
+        different length compare by RATE, not by shape. Not with density.
+    x_scale, y_scale: "log" (default) or "linear", for the height axis and the top panel's y axis. With
+        x_scale="linear" an integer `bins` gives LINEAR bins (equal width), with "log" log-spaced bins.
+    **kw: style of every histogram (lw, alpha, ...). Returns the Axes: [top] or [top, bottom]."""
+    if len(events) != len(recs):
+        raise ValueError(f"{len(events)} event sets for {len(recs)} recordings")
+    labels = list(labels) if labels is not None else [getattr(r, "name", f"#{i}") for i, r in enumerate(recs)]
+    if isinstance(reference, str):
+        if reference not in labels:
+            raise ValueError(f"reference {reference!r} is not one of the labels {labels}")
+        reference = labels.index(reference)
+    elif reference is not None and not 0 <= reference < len(labels):
+        raise ValueError(f"reference {reference}: there are {len(labels)} measurements (0..{len(labels) - 1})")
+    for name, sc in (("x_scale", x_scale), ("y_scale", y_scale)):
+        if sc not in ("log", "linear"):
+            raise ValueError(f"{name} must be 'log' or 'linear', not {sc!r}")
+    if lower not in ("ratio", "difference"):
+        raise ValueError(f"lower must be 'ratio' or 'difference', not {lower!r}")
+    if per_hour and density:
+        raise ValueError("per_hour and density both normalize: choose one")
+    colors = list(colors) if colors is not None else [("k" if i == reference else f"C{i}") for i in range(len(recs))]
+    data = [_heights_mv(ev, rec) for ev, rec in zip(events, recs)]
+    heights = [h for h, _ in data]
+    hours = [hr for _, hr in data]
+    if isinstance(bins, (int, np.integer)):
+        allh = np.concatenate(heights) if heights else np.zeros(0)
+        if range_mv is not None:
+            lo, hi = float(range_mv[0]), float(range_mv[1])
+            if lo <= 0 and x_scale == "log":                            # a log axis cannot start at 0
+                inside = allh[allh <= hi]
+                lo = float(inside.min()) if len(inside) else hi * 1e-3
+        else:
+            if len(allh) == 0:
+                raise ValueError("no events in any measurement")
+            lo, hi = float(allh.min()), float(allh.max()) * 1.001
+        edges = (np.geomspace if x_scale == "log" else np.linspace)(lo, hi, int(bins) + 1)
+    else:
+        edges = np.asarray(bins, dtype=float)
+    if axes is None:
+        if reference is None:
+            axes = [plt.subplots(figsize=(12, 4.5), layout="constrained")[1]]
+        else:
+            fig, axs = plt.subplots(2, 1, figsize=(12, 7), sharex=True, gridspec_kw=dict(height_ratios=[2, 1]),
+                                    layout="constrained")
+            axes = list(axs)
+    top = axes[0]
+    for i, (h, lab, col) in enumerate(zip(heights, labels, colors)):
+        n_in = int(((h >= edges[0]) & (h <= edges[-1])).sum())
+        ref_txt = " (reference)" if i == reference else ""
+        top.hist(h, list(edges), density=density, weights=np.full(len(h), 1 / hours[i]) if per_hour else None,
+                 **_style(dict(histtype="step", color=col, lw=1.6, ls="--" if i == reference else "-",
+                               label=f"{lab}{ref_txt}: {n_in:,} events in {hours[i]:.1f} h"), kw, Patch))
+    top.set_xscale(x_scale); top.set_yscale(y_scale); top.set_xlim(edges[0], edges[-1])
+    unit = "1/mV" if density else ("events per bin per hour" if per_hour else "events per bin")
+    top.set_ylabel("probability density [1/mV]" if density else unit)
+    top.set_title("heights of " + ", ".join(labels) + (" (normalized: area 1)" if density else ""))
+    where = dict(loc="upper left", bbox_to_anchor=(1.01, 1.0), borderaxespad=0.0) if legend_outside else {}
+    top.legend(fontsize=8, **where)
+    if reference is None:
+        top.set_xlabel("height above the local baseline [mV]")
+        return axes
+    bot = axes[1]
+    centres = np.sqrt(edges[:-1] * edges[1:]) if x_scale == "log" else (edges[:-1] + edges[1:]) / 2
+    width = np.diff(edges)
+    cnt = [np.histogram(h, edges)[0].astype(float) for h in heights]
+    scale = [1.0 / (max(c.sum(), 1.0) * width) if density else np.full_like(width, 1 / hr if per_hour else 1.0)
+             for c, hr in zip(cnt, hours)]
+    ref_c, ref_s = cnt[reference], scale[reference]
+    ys: List[np.ndarray] = []
+    for i, (c, sc, lab, col) in enumerate(zip(cnt, scale, labels, colors)):
+        if i == reference:
+            continue
+        with np.errstate(divide="ignore", invalid="ignore"):
+            if lower == "ratio":
+                y = np.where(ref_c > 0, (c * sc) / (ref_c * ref_s), np.nan)
+                e = y * np.sqrt(1.0 / np.where(c > 0, c, np.nan) + 1.0 / np.where(ref_c > 0, ref_c, np.nan))
+                name = f"{lab} / {labels[reference]}"
+            else:
+                y = c * sc - ref_c * ref_s
+                e = np.sqrt(c * sc ** 2 + ref_c * ref_s ** 2)
+                name = f"{lab} - {labels[reference]}"
+        bot.errorbar(centres, y, yerr=e, fmt="o", ms=3, color=col, elinewidth=0.8, capsize=0, label=name)
+        ys.append(y[np.isfinite(y)])
+    vals = np.concatenate(ys) if ys else np.zeros(0)
+    if lower == "ratio" and len(vals):                                  # most of the points, not the outliers
+        bot.set_ylim(0, max(2.0, 1.3 * float(np.percentile(vals, 95))))
+    bot.axhline(1.0 if lower == "ratio" else 0.0, color="k", lw=0.8, ls="--")
+    bot.set_xscale(x_scale)
+    bot.set_ylabel(f"ratio to\n{labels[reference]}" if lower == "ratio" else
+                   f"minus {labels[reference]}\n[{unit}]")
+    bot.set_xlabel("height above the local baseline [mV]")
+    bot.legend(fontsize=8, **where)
+    return axes
+
+
+def plot_heights_compare(events: Sequence[Sequence[Events]], recs: Sequence[Union[SegmentLike, Recording]],
+                         labels: Optional[Sequence[str]] = None, bins: Union[int, Sequence[float]] = 100,
+                         range_mv: Optional[Tuple[float, float]] = None, per_hour: bool = True,
+                         reference: Optional[Union[int, str]] = None, colors: Optional[Sequence[str]] = None,
+                         errors: bool = True, xscale: str = "log", yscale: str = "log",
+                         normalize: Optional[str] = None, lower: str = "ratio",
+                         axes: Optional[Sequence[Axes]] = None, **kw: Any) -> Sequence[Axes]:
+    """The height histograms of SEVERAL measurements on one plot, with the same log bins, as steps.
+
+        plot_heights_compare(events, recordings, labels=["free", "source", "source + pulses"])   # pre-trigger
+        plot_heights_compare(triggers_of, recordings, range_mv=(5, 3000))                         # filtered
+
+    events: one SegmentEvents (or list of Events, one per segment) per measurement; recs: the matching Recordings.
+    per_hour=True: counts per hour of data in each bin (the live time is the sum of the durations of the segments
+    in each events list), so measurements of different length compare directly; False: raw counts.
+    reference: the background measurement, by its label (e.g. "free + pulses") or its index in the list (e.g. 0).
+    Its curve is drawn in black, dashed, marked "(reference)" in the legend, and a lower panel compares each other
+    measurement with it, bin by bin:
+    lower="ratio" (default): measurement / reference, in the units of the top panel (1 = the same; 1.5 = 50 % more).
+        Error band: ratio x sqrt(1/n + 1/n_ref) (Poisson, both counts). Empty where the reference has no counts.
+        With normalize "hour" or "rate" it is the ratio of the rates; with "pdf" or "fraction", of the shapes
+    lower="difference": measurement MINUS reference (symmetric-log axis if yscale="log"); with normalize="rate":
+        what the source adds, in events/h/mV. The y axis is
+    symmetric-log, so negative bins (fewer events than the background: fluctuations, or a real deficit) are visible.
+    errors=True: a light band around each line, +- sqrt(n) (the Poisson error of the n counts in the bin): where two
+    bands overlap, the difference between the measurements there is not significant.
+    xscale "log" (log-spaced bins, default) or "linear" (equal-width bins); yscale "log" or "linear".
+    Plain counts on a linear voltage axis: per_hour=False, xscale="linear", yscale="linear".
+    normalize: what the y axis is (overrides per_hour):
+        "counts"    events in each bin
+        "hour"      events per hour in each bin (= per_hour=True)
+        "rate"      events per hour per mV: each bin divided by its width, so log and linear bins give the same
+                    curve (a true spectrum: the area under it between two heights = events per hour there)
+        "pdf"       probability density [1/mV]: the area under each curve is 1. Compares the SHAPES only, whatever
+                    the number of events or the hours
+        "fraction"  fraction of the events in each bin (the bins of each curve add up to 1)
+    The bins are equal in log or in mV as xscale; with log bins use "rate" or "pdf" to read the y axis per mV.
+    **kw go to every step line (lw, alpha, ...).
+    Returns the Axes (one, or [top, bottom] with reference)."""
+    from .recording import Recording as _Rec, as_segment
+    from .pretrigger import SegmentEvents as _SE
+    if len(events) != len(recs):
+        raise ValueError(f"{len(events)} event sets for {len(recs)} recordings")
+    labels = list(labels) if labels is not None else [getattr(r, "name", f"#{i}") for i, r in enumerate(recs)]
+    if isinstance(reference, str):
+        if reference not in labels:
+            raise ValueError(f"reference {reference!r} is not one of the labels {labels}")
+        reference = labels.index(reference)
+    elif reference is not None and not 0 <= reference < len(labels):
+        raise ValueError(f"reference {reference}: there are {len(labels)} measurements (0..{len(labels) - 1})")
+    if colors is not None:                                              # the user's colours, as given
+        colors = list(colors)
+    else:                                                               # default: the reference in black
+        colors = [("k" if i == reference else f"C{i}") for i in range(len(recs))]
+    heights, live_h = [], []
+    for ev, rec in zip(events, recs):
+        evl = list(ev) if isinstance(ev, (list, tuple)) else [ev]
+        if isinstance(rec, _Rec):
+            segs = list(ev.segments) if isinstance(ev, _SE) else list(rec.segments)[:len(evl)]
+            vpc, dur = rec.volts_per_code, sum(rec.segment(s).duration_s for s in segs)
+        else:
+            sg = as_segment(rec)
+            vpc, dur = sg.volts_per_code, sg.duration_s * len(evl)
+        h = np.concatenate([np.asarray(e.heights, dtype=float) for e in evl]) * vpc * 1e3 if evl else np.zeros(0)
+        heights.append(h[np.isfinite(h) & (h > 0)]); live_h.append(dur / 3600)
+    if range_mv is not None:
+        lo, hi = float(range_mv[0]), float(range_mv[1])
+    else:
+        allh = np.concatenate(heights) if heights else np.zeros(0)
+        if len(allh) == 0:
+            raise ValueError("no events in any measurement")
+        lo, hi = float(allh.min()), float(allh.max()) * 1.001
+    if xscale == "log" and lo <= 0:                                     # a log axis cannot start at 0: start at the
+        pos = np.concatenate([h[(h > 0) & (h <= hi)] for h in heights]) if heights else np.zeros(0)
+        lo = float(pos.min()) if len(pos) else hi * 1e-3                # smallest event inside the range
+    if isinstance(bins, (int, np.integer)):
+        edges = (np.geomspace(lo, hi, int(bins) + 1) if xscale == "log"
+                 else np.linspace(0.0 if range_mv is None else lo, hi, int(bins) + 1))
+    else:
+        edges = np.asarray(bins, dtype=float)
+    counts = [np.histogram(h, edges)[0].astype(float) for h in heights]
+    mode = normalize or ("hour" if per_hour else "counts")
+    width = np.diff(edges)
+    n_ins = [max(float(c.sum()), 1.0) for c in counts]
+    norm_by_mode = {"counts": lambda t, n: np.ones_like(width),
+                    "hour": lambda t, n: np.full_like(width, 1.0 / t if t > 0 else 1.0),
+                    "rate": lambda t, n: (1.0 / t if t > 0 else 1.0) / width,
+                    "pdf": lambda t, n: 1.0 / (n * width),
+                    "fraction": lambda t, n: np.full_like(width, 1.0 / n)}
+    if mode not in norm_by_mode:
+        raise ValueError(f"normalize must be one of {list(norm_by_mode)}, not {mode!r}")
+    norm = [norm_by_mode[mode](t, n) for t, n in zip(live_h, n_ins)]
+    unit_y = {"counts": "events per bin", "hour": "events / h per bin", "rate": "events / h / mV",
+              "pdf": "probability density [1/mV]", "fraction": "fraction of events per bin"}[mode]
+    if axes is None:
+        if reference is None:
+            axes = [plt.subplots(figsize=(10, 5))[1]]
+        else:
+            fig, axs = plt.subplots(2, 1, figsize=(10, 7.5), sharex=True, gridspec_kw=dict(height_ratios=[2, 1.2]))
+            axes = list(axs)
+    top = axes[0]
+    for i, (c, nm, lab, col, t, h) in enumerate(zip(counts, norm, labels, colors, live_h, heights)):
+        n_in = int(((h >= edges[0]) & (h <= edges[-1])).sum())
+        is_ref = i == reference
+        style = _style(dict(color=col, lw=1.6, where="post", ls="--" if is_ref else "-",
+                            label=f"{lab}{' (reference)' if is_ref else ''}: {n_in:,} events, {t:.1f} h"
+                                  + (f" ({n_in / t:.1f}/h)" if t > 0 else "")),
+                       kw)
+        y = c * nm
+        top.step(edges, np.r_[y, y[-1]], **style)
+        err = np.sqrt(c) * nm
+        if errors:
+            top.fill_between(edges, np.r_[y - err, (y - err)[-1]].clip(min=0), np.r_[y + err, (y + err)[-1]],
+                             step="post", color=col, alpha=0.15, lw=0)
+    top.set_xscale(xscale); top.set_yscale(yscale); top.set_xlim(edges[0], edges[-1])
+    top.set_ylabel(unit_y); top.legend(fontsize=8)
+    top.set_title("heights of " + ", ".join(labels))
+    if reference is not None:
+        bot = axes[1]
+        ref_y, ref_n = counts[reference] * norm[reference], counts[reference]
+        if lower == "ratio":
+            seen: List[np.ndarray] = []
+            for i, (c, nm, lab, col) in enumerate(zip(counts, norm, labels, colors)):
+                if i == reference:
+                    continue
+                with np.errstate(divide="ignore", invalid="ignore"):
+                    r = np.where(ref_y > 0, c * nm / ref_y, np.nan)    # no reference counts: no ratio
+                    e = r * np.sqrt(1.0 / np.where(c > 0, c, np.nan) + 1.0 / np.where(ref_n > 0, ref_n, np.nan))
+                seen.append(r[np.isfinite(r) & (r > 0)])
+                bot.step(edges, np.r_[r, r[-1]], **_style(dict(color=col, lw=1.6, where="post",
+                                                               label=f"({lab}) / ({labels[reference]})"), kw))
+                if errors:
+                    lo_b = np.clip(r - e, 1e-3, None) if yscale == "log" else r - e
+                    bot.fill_between(edges, np.r_[lo_b, lo_b[-1]], np.r_[r + e, (r + e)[-1]], step="post",
+                                     color=col, alpha=0.15, lw=0)
+            bot.set_yscale(yscale)
+            vals = np.concatenate(seen) if seen else np.zeros(0)
+            if yscale == "log" and len(vals):                           # the ratios themselves, not their error bands
+                bot.set_ylim(min(0.5, vals.min() / 1.5), max(2.0, vals.max() * 1.5))
+            bot.axhline(1, color="k", lw=0.8, ls="--")
+            bot.set_ylabel(f"ratio to\n{labels[reference]}")
+            bot.set_title(f"ratio to the reference: {labels[reference]}  (1: same, > 1: more than the reference; "
+                          f"empty where the reference has no counts)", fontsize=9)
+        elif lower == "difference":
+            ref_e2 = ref_n * norm[reference] ** 2
+            floor: Optional[float] = None
+            for i, (c, nm, lab, col) in enumerate(zip(counts, norm, labels, colors)):
+                if i == reference:
+                    continue
+                d = c * nm - ref_y
+                e = np.sqrt(c * nm ** 2 + ref_e2)
+                big = float(np.abs(d).max()) if len(d) else 0.0
+                floor = max(floor or 0.0, big) or None                  # the largest |difference| of all the curves
+                bot.step(edges, np.r_[d, d[-1]], **_style(dict(color=col, lw=1.6, where="post",
+                                                               label=f"({lab}) - ({labels[reference]})"), kw))
+                if errors:
+                    bot.fill_between(edges, np.r_[d - e, (d - e)[-1]], np.r_[d + e, (d + e)[-1]], step="post",
+                                     color=col, alpha=0.15, lw=0)
+            bot.set_yscale("symlog" if yscale == "log" else "linear",   # linear within 1 % of the largest
+                           **({"linthresh": 0.01 * floor if floor else 1.0} if yscale == "log" else {}))
+            bot.axhline(0, color="k", lw=0.8)
+            bot.set_ylabel(f"minus {labels[reference]}\n[{unit_y}]")
+            bot.set_title(f"difference to the reference: {labels[reference]}  (> 0: more than the reference)",
+                          fontsize=9)
+        else:
+            raise ValueError(f"lower must be 'ratio' or 'difference', not {lower!r}")
+        bot.set_xscale(xscale)
+        bot.legend(fontsize=8); axes[-1].set_xlabel("height above the local baseline [mV]")
+    else:
+        top.set_xlabel("height above the local baseline [mV]")
+    return axes
 
 
 def plot_pretrigger(rec: SegmentLike, events: Optional[Events] = None, start_s: float = 0.0, duration_s: float = 10.0,
@@ -645,6 +1009,169 @@ def plot_filtered_events(rec: Union[SegmentLike, Recording], of: OptimumFilter, 
             a_raw.set_ylabel(f"raw [{unit}]", fontsize=8); a_f.set_ylabel(f"filtered [{unit}]", fontsize=8)
         a_f.set_xlabel("time from the event [ms]", fontsize=8)
     return axes
+
+
+def plot_chi2(res: Any, mark: Optional[Sequence[Tuple[int, int]]] = None, cut: Any = None,
+              metric: str = "delta", n_noise: Optional[float] = None, ax: Optional[Axes] = None,
+              **kw: Any) -> Axes:
+    """The shape of every trigger against its amplitude (OptimumFilter.chi2_triggers, run it first), one colour per
+    segment, log amplitude axis.
+    metric "delta" (default): the shape error as a fraction of the event; ~0 for the template shape, 0.5-1 for
+        another shape. The grey band is its noise limit (~ n_bins^1/4 / SNR): below it delta cannot be told from 0,
+        so the small events spread up to it.
+    metric "chi2": the reduced chi2 (log axis; ~1 = template + noise).
+    mark: [(segment, sample), ...] circled in red, e.g. res.filter_only(10) (the events of plot_filtered_events).
+    cut: the limit of FilterResults.shape_cut (a number, or a function of the amplitude in mV), drawn as a dashed
+    line: what is above it is removed. n_noise: as shape_cut, the limit widened to n_noise x the noise limit
+    (drawn: the dashed line follows the larger of the two). **kw: style of the points. Returns the Axes."""
+    if metric not in ("delta", "chi2"):
+        raise ValueError(f"metric must be 'delta' or 'chi2', not {metric!r}")
+    if any(len(r.trig_delta) != len(r.trig_samples) for r in res):
+        raise ValueError("no shape yet: run of.chi2_triggers(rec, res) first")
+    val = (lambda r: r.trig_delta) if metric == "delta" else (lambda r: r.trig_chi2)
+    ax = _ax(ax, figsize=(9, 5.5))
+    for i, r in enumerate(res):
+        A = np.asarray(r.trig_amps) * 1e3
+        ax.scatter(A, val(r), **_style(dict(s=12, color=f"C{i % 10}", alpha=0.7,
+                                            label=f"seg {r.segment}: {len(A)} triggers"), kw, PolyCollection))
+    amps = np.concatenate([np.asarray(r.trig_amps) for r in res]) * 1e3
+    ok = np.isfinite(amps) & (amps > 0)
+    if metric == "delta" and ok.any():
+        A = np.concatenate([np.asarray(r.trig_amps) for r in res])[ok] * 1e3
+        L = np.concatenate([np.asarray(r.trig_delta_limit) for r in res])[ok]
+        o = np.argsort(A)
+        good = np.isfinite(L[o])
+        ax.fill_between(A[o][good], 0, L[o][good], color="0.85", zorder=0, label="noise limit of delta")
+    sat = [(np.asarray(r.trig_amps)[r.trig_saturated] * 1e3, val(r)[r.trig_saturated]) for r in res
+           if len(r.trig_saturated) == len(r.trig_samples) and r.trig_saturated.any()]
+    if sat:
+        a, c = np.concatenate([x[0] for x in sat]), np.concatenate([x[1] for x in sat])
+        ax.scatter(a, c, s=60, marker="s", facecolors="none", edgecolors="k", lw=1.2,
+                   label=f"saturated ({len(a)}): kept by shape_cut")
+    if mark:
+        pts = []
+        for sg, t in mark:
+            r = res.of(sg)
+            j = np.flatnonzero(np.asarray(r.trig_samples) == t)
+            if len(j):
+                pts.append((r.trig_amps[j[0]] * 1e3, val(r)[j[0]]))
+        if pts:
+            a, c = np.array(pts).T
+            ax.scatter(a, c, s=130, facecolors="none", edgecolors="r", lw=1.5, label=f"marked ({len(pts)})")
+    if cut is not None and ok.any():
+        if n_noise is not None and metric == "delta":
+            a = np.concatenate([np.asarray(r.trig_amps) for r in res])[ok] * 1e3
+            L = np.concatenate([np.asarray(r.trig_delta_limit) for r in res])[ok]
+            o = np.argsort(a)
+            a, L = a[o], L[o]
+            base = np.broadcast_to(np.asarray(cut(a) if callable(cut) else cut, dtype=float), a.shape)
+            ax.plot(a, np.fmax(base, n_noise * L), "r--", lw=1.2,
+                    label=f"cut: removed above max(limit, {n_noise:g} x noise)")
+        else:
+            a = np.geomspace(amps[ok].min(), amps[ok].max(), 200)
+            lim = np.broadcast_to(np.asarray(cut(a) if callable(cut) else cut, dtype=float), a.shape)
+            ax.plot(a, lim, "r--", lw=1.2, label="cut: removed above")
+    ax.set_xscale("log")
+    if metric == "chi2":
+        ax.axhline(1.0, color="k", ls=":", lw=1, label="chi2 = 1 (template + noise)")
+        ax.set_yscale("log"); ax.set_ylabel("reduced chi2 of the optimum filter")
+    else:
+        ax.set_ylim(bottom=0); ax.set_ylabel("shape error delta (fraction of the event)")
+    ax.set_xlabel("filter amplitude [mV]")
+    ax.set_title(f"shape of the triggers: {metric}"); ax.legend(fontsize=8)
+    return ax
+
+
+def plot_truncated_fits(rec: Union[SegmentLike, Recording], of: OptimumFilter, res: Any,
+                        picks: Optional[Sequence[Tuple[int, int]]] = None, limit_v: Optional[float] = None,
+                        ncols: int = 5, **kw: Any) -> Sequence[Axes]:
+    """The truncated fit (OptimumFilter.truncated_fit) of each pick, one panel each: raw data (grey, baseline
+    removed), the samples left out of the fit (red: the clipped top, and above limit_v), the fitted template (blue)
+    and the truncation height (dashed). picks: [(segment, sample), ...]; default: the saturated triggers of `res`
+    (chi2_triggers flags them). limit_v / **kw: as truncated_fit; use the same as truncated_fit_triggers.
+    The title gives the filter amplitude and the truncated-fit amplitude. Returns the Axes."""
+    from .recording import Recording as _Rec, as_segment
+    if picks is None:
+        picks = [(r.segment, int(t)) for r in res if len(r.trig_saturated) == len(r.trig_samples)
+                 for t in np.asarray(r.trig_samples)[r.trig_saturated]]
+    if not picks:
+        raise ValueError("nothing to plot: no saturated triggers (run of.chi2_triggers(rec, res) first)")
+    n = len(picks)
+    nrows = (n + ncols - 1) // ncols
+    fig, axs = plt.subplots(nrows, min(n, ncols), figsize=(3.2 * min(n, ncols), 2.8 * nrows), squeeze=False,
+                            layout="constrained")
+    axes = list(axs.ravel())
+    for ax, (sg, t) in zip(axes, picks):
+        seg = rec.segment(sg) if isinstance(rec, _Rec) else as_segment(rec)
+        f = of.truncated_fit(seg, int(t), limit_v=limit_v, **kw)
+        if not len(f["model"]):
+            ax.set_title(f"seg {sg}, {t / seg.rate:.1f} s: too close to the edge", fontsize=8); continue
+        y = np.asarray(seg.codes[f["start"]:f["start"] + len(f["model"])]).astype(np.float64) * seg.volts_per_code
+        tms = (np.arange(len(y)) - of.tau_M) / seg.rate * 1e3
+        b = f["model"] - f["amp"] * np.interp(np.arange(len(y)) - f["shift"], np.arange(len(y)),
+                                               of.template[:of.n_template], left=0.0)   # the fitted baseline alone
+        ax.plot(tms, (y - b) * 1e3, color="0.4", lw=0.6, label="data")
+        ax.plot(tms[~f["mask"]], (y - b)[~f["mask"]] * 1e3, ".", color="tab:red", ms=1.5, label="left out")
+        ax.plot(tms, (f["model"] - b) * 1e3, color="tab:blue", lw=1.2, label="truncated fit")
+        if limit_v is not None:
+            ax.axhline(limit_v * 1e3, color="k", ls="--", lw=0.8)
+        r = res.of(sg)
+        j = np.flatnonzero(np.asarray(r.trig_samples) == t)
+        filt = f"filter {r.trig_amps[j[0]] * 1e3:.0f} mV, " if len(j) else ""
+        ax.set_title(f"seg {sg}, {t / seg.rate:.1f} s\n{filt}fit {f['amp'] * 1e3:.0f} mV", fontsize=8)
+        ax.set_xlim(tms[0], min(tms[-1], 150)); ax.tick_params(labelsize=7)
+        ax.set_xlabel("time from the event [ms]", fontsize=8)
+    axes[0].set_ylabel("above the baseline [mV]", fontsize=8); axes[0].legend(fontsize=6)
+    for ax in axes[n:]:
+        ax.set_visible(False)
+    return axes[:n]
+
+
+CATEGORY_STYLE = {"pulse": ("tab:blue", "o"), "pileup": ("tab:green", "D"), "glitch": ("tab:red", "x"),
+                  "saturated": ("k", "s"), "bad": ("tab:orange", "v"), "edge": ("0.6", "."), "pileup2": ("tab:olive", "d")}
+
+
+def plot_categories(res: Any, metric: str = "delta1", ax: Optional[Axes] = None, min_lr: Optional[float] = None,
+                    **kw: Any) -> Axes:
+    """Every trigger by its category (res.categorize after classify): the metric against the filter amplitude, one
+    colour and marker per category, with the count in the legend.
+    metric "delta1": the one-pulse shape error (as plot_chi2); "glitch_lr": min(chi2 pulse models) - chi2 glitch
+    (symmetric-log axis; > 0 the glitch template fits better; min_lr: the dashed threshold of categorize);
+    "delta2": the two-pulse shape error. **kw: style of the points. Returns the Axes."""
+    ax = _ax(ax, figsize=(9, 5.5))
+    A = np.concatenate([np.asarray(r.trig_amps) for r in res]) * 1e3
+    if any("category" not in r.info for r in res):
+        raise ValueError("run classify(of, rec, res, glitch) and res.categorize(...) first")
+    C = np.concatenate([np.asarray(r.info["category"]) for r in res])
+    V = np.concatenate([np.asarray(r.info[metric], dtype=float) for r in res])
+    for c, (col, mk) in CATEGORY_STYLE.items():
+        m = C == c
+        if m.any():
+            ax.scatter(A[m], V[m], **_style(dict(s=22 if mk in "xD" else 14, color=col, marker=mk,
+                                                 label=f"{c} ({int(m.sum())})", alpha=0.8), kw, PolyCollection))
+    ax.set_xscale("log"); ax.set_xlabel("filter amplitude [mV]")
+    if metric == "glitch_lr":
+        ax.set_yscale("symlog", linthresh=10)
+        ax.axhline(0, color="k", lw=0.6)
+        if min_lr is not None:
+            ax.axhline(min_lr, color="tab:red", ls="--", lw=1, label=f"glitch above {min_lr:g}")
+        ax.set_ylabel("chi2 best pulse model - chi2 glitch\n(> 0: the glitch fits better)")
+    else:
+        ax.set_ylim(bottom=0); ax.set_ylabel(f"{metric}: shape error (fraction of the event)")
+    ax.set_title(f"triggers by category: {metric}"); ax.legend(fontsize=8)
+    return ax
+
+
+def plot_glitch_template(glitch: Any, ax: Optional[Axes] = None, **kw: Any) -> Axes:
+    """The glitch template of classify.build_glitch_template, around its rising edge."""
+    ax = _ax(ax, figsize=(8, 3.2))
+    t = (np.arange(len(glitch.template)) - glitch.edge) / glitch.rate * 1e3
+    ax.plot(t, glitch.template, **_style(dict(color="tab:red", lw=1.3), kw))
+    ax.set_xlim(-glitch.pre_ms - 5, glitch.post_ms + 5); ax.axhline(0, color="0.6", lw=0.5)
+    ax.set_xlabel("time from the rising edge [ms]"); ax.set_ylabel("height / plateau")
+    ax.set_title(f"glitch template: average of {glitch.n_used} glitches "
+                 f"(duration {np.median(glitch.widths_ms):.1f} ms median)")
+    return ax
 
 
 def plot_padded_template(of: OptimumFilter, axes: Optional[Sequence[Axes]] = None, **kw: Any) -> Sequence[Axes]:

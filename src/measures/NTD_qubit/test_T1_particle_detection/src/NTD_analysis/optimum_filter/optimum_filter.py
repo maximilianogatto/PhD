@@ -6,7 +6,7 @@ signal over noise power (Gatti-Manfredi; Ferreiro Iachellini's thesis Eq. 4.11):
 
     H(f) = conj(S(f)) / P(f)            A = sum_f Re[H(f) X(f)] / sum_f |S(f)|^2 / P(f)
 
-so a template of amplitude A returns exactly A (the output is in volts). Choices, as in ntd_optimal_filter.ipynb:
+so a template of amplitude A returns exactly A (the output is in volts). Choices:
   * DC bin = 0: the baseline offset carries no pulse information;
   * frequencies above f_max are dropped, where f_max holds `info_fraction` of the total information |S|^2/P: above
     it S/P is a ratio of two tiny numbers and only adds artefacts;
@@ -25,11 +25,11 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
-from scipy.signal import fftconvolve, find_peaks
+from scipy.signal import find_peaks, oaconvolve
 
 from .parallel import thread_map
 from .report import Step, log
@@ -96,8 +96,8 @@ class FilteredStream:
     def triggers(self, k: float = 5.0, distance_s: Optional[float] = None, local: bool = True,
                  window_s: float = 5.0, block_s: float = 0.5, mirror: bool = False,
                  blocks: Optional[Tuple[np.ndarray, np.ndarray]] = None, veto: Optional[np.ndarray] = None,
-                 scheme: str = "window", burst: Optional[Tuple[float, float]] = (0.12, 2.0), burst_s: float = 0.1
-                 ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+                 scheme: str = "window", burst: Optional[Tuple[float, float]] = (0.12, 2.0), burst_s: float = 0.1,
+                 lobe_frac: Optional[float] = 0.15) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """Events found ON THE FILTERED SIGNAL: peaks of the output above k * sigma.
 
         k           threshold in units of the noise of the filter output
@@ -121,6 +121,10 @@ class FilteredStream:
                     itself explains: excess = sqrt(MAD^2 - sigma^2) <= max(frac * amplitude, sigmas * sigma). A pulse
                     rings at <= ~8 % of its height around it; a burst of noise scatters over its whole length at
                     ~20 % or more of the 'amplitude' it fakes (seg 0, 486.8 s: 21 %)
+        lobe_frac   side-lobe veto (None: off): a trigger is dropped when another one within one dead time is more than
+                    1 / lobe_frac times larger. The output of a pulse rings at fixed offsets up to ~10 % of the pulse,
+                    also BEFORE it (-285 ... -240 ms, -88 ms), so a 2 V pulse makes ~200 mV lobes; with the "window"
+                    scheme they became triggers. A real pulse that small that close would be inside that ringing.
         Returns (segment samples, amplitudes [V], sigma at each trigger [V])."""
         v = -self.values if mirror else self.values
         n_win = int(self.params.get("N", 1))
@@ -163,12 +167,23 @@ class FilteredStream:
                 excess = np.sqrt(max(mad * mad - sg * sg, 0.0))
                 if excess > max(frac * hts[i], nsig * sg):
                     keep[i] = False
+        if lobe_frac is not None and len(pk):
+            # SIDE LOBES of large pulses: the output of a pulse rings (the notches of the noise lines) at fixed
+            # offsets, up to ~10 % of the pulse (measured: -285, -278, -254, -240, -88 ... +22 ms) and also BEFORE
+            # it. A 2 V pulse makes ~200 mV lobes, far above the threshold; the "window" scheme opens its window at the
+            # first lobe 285 ms early, which does not reach the pulse, and keeps a lobe as a trigger. So: a trigger
+            # with a trigger lobe_frac^-1 times larger within one dead time is that pulse's lobe, not an event.
+            for i in np.flatnonzero(keep)[np.argsort(-hts[keep])]:      # the largest first
+                if keep[i]:
+                    shadow = keep & (np.abs(pk - pk[i]) <= distance) & (hts <= lobe_frac * hts[i])
+                    keep &= ~shadow
         if mirror:
             # the filter output of a pulse has NEGATIVE side lobes (~20 % of the peak, ~10 ms before it: the notches
             # of the noise lines make it ring). On -output they look like triggers of 0.2 x the pulse; they are
             # pulses, not noise. So the mirror search ignores everything within one dead time of a real trigger.
             real = (veto if veto is not None else
-                    self.triggers(k, distance_s, local, window_s, block_s, blocks=blocks, scheme=scheme, burst=burst, burst_s=burst_s)[0]) - self.first
+                    self.triggers(k, distance_s, local, window_s, block_s, blocks=blocks, scheme=scheme, burst=burst, burst_s=burst_s,
+                                  lobe_frac=lobe_frac)[0]) - self.first
             if len(real):
                 j = np.searchsorted(real, pk)                           # the real triggers either side of each peak
                 left, right = real[np.clip(j - 1, 0, len(real) - 1)], real[np.clip(j, 0, len(real) - 1)]
@@ -191,6 +206,12 @@ class FilterResult:
     trig_sigma: np.ndarray        # local sigma at each trigger [V]
     mirror_samples: np.ndarray    # the same search on -output (noise only; pulse side lobes vetoed)
     mirror_amps: np.ndarray
+    trig_chi2: np.ndarray = field(default_factory=lambda: np.zeros(0))   # OptimumFilter.chi2_triggers (NaN: edge)
+    trig_delta: np.ndarray = field(default_factory=lambda: np.zeros(0))  # shape error delta (chi2_triggers)
+    trig_delta_limit: np.ndarray = field(default_factory=lambda: np.zeros(0))   # its noise limit ~ n_bins^1/4 / SNR
+    trig_saturated: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=bool))   # clipped at the ADC full scale
+    trig_amps_trunc: np.ndarray = field(default_factory=lambda: np.zeros(0))   # truncated-fit amplitude [V] (NaN: not fitted)
+    info: Dict[str, np.ndarray] = field(default_factory=dict)   # more per-trigger arrays (classify.py: pile-up, glitch)
 
     def events_of(self, events: Any, volts_per_code: float) -> Any:
         """The given Events with heights = the filter amplitudes, the mirror triggers as false_*, the local sigma and
@@ -226,6 +247,188 @@ class FilterResults(List[FilterResult]):
         super().__init__(results)
         self.input_events = list(events)
         self.volts_per_code = float(volts_per_code)
+        self.rejected: List[Tuple[int, int]] = []      # shape_cut/select: the triggers removed, [(segment, sample)]
+
+    def shape_cut(self, limit: Union[float, Callable[[np.ndarray], np.ndarray]], metric: str = "delta",
+                  keep_edge: bool = True, keep_saturated: bool = True, n_noise: Optional[float] = None,
+                  verbose: bool = True) -> "FilterResults":
+        """The same results with only the PULSE-SHAPED triggers: shape error at most `limit`. Run
+        OptimumFilter.chi2_triggers(rec, res) first.
+
+            of.chi2_triggers(rec, res)
+            clean = res.shape_cut(0.3)                     # delta <= 0.3: at most 30 % of the event unexplained
+            plot_heights(clean.triggers(), rec)            # everything works on `clean` as on `res`
+            plot_filtered_events(rec, of, clean.rejected[:10], res=res)   # what the cut removed (largest first)
+
+        metric "delta" (default): the shape error as a fraction of the event (OptimumFilter.shape): the same limit
+            at every amplitude. "chi2": the reduced chi2 (grows with the amplitude, dilutes over the window).
+        limit: a number, or a function of the filter amplitude in mV returning the limit (draw it first with
+            plot_chi2(res, cut=...)).
+        keep_edge: triggers without a value (NaN: too close to the start/end of a segment) are kept (True) or dropped.
+        n_noise: (metric "delta") widen the limit where the noise does: keep delta <= max(limit, n_noise x
+            delta_limit). Near the threshold delta cannot be measured better than its noise limit (~0.6 at 15 mV),
+            so a fixed limit removes small real pulses too; n_noise=3 keeps them (3 sigma), while a burst (delta
+            1.5-3) still goes. None: the fixed limit only.
+        keep_saturated: triggers clipped at the ADC full scale (trig_saturated) are kept whatever their shape (True:
+            they are real events, the clipping alone spoils the shape; their amplitude is not reliable) or dropped.
+        Only the triggers are cut: the mirror triggers (noise) and events() are as before.
+        Returns a new FilterResults; its .rejected lists the removed triggers, largest amplitude first."""
+        from dataclasses import replace
+        if metric not in ("delta", "chi2"):
+            raise ValueError(f"metric must be 'delta' or 'chi2', not {metric!r}")
+        if any(len(r.trig_delta) != len(r.trig_samples) for r in self):
+            raise ValueError("no shape yet: run of.chi2_triggers(rec, res) first")
+        masks, rejected = [], []
+        for r in self:
+            a_mv = np.asarray(r.trig_amps, dtype=float) * 1e3
+            lim = np.broadcast_to(np.asarray(limit(a_mv) if callable(limit) else limit, dtype=float), a_mv.shape)
+            val = np.asarray(r.trig_delta if metric == "delta" else r.trig_chi2, dtype=float)
+            if n_noise is not None and metric == "delta":
+                lim = np.fmax(lim, n_noise * np.asarray(r.trig_delta_limit, dtype=float))
+            keep = np.where(np.isnan(val), keep_edge, val <= lim)
+            sat = np.asarray(r.trig_saturated, dtype=bool) if len(r.trig_saturated) == len(keep) \
+                else np.zeros(len(keep), dtype=bool)
+            keep = np.where(sat, keep_saturated, keep)
+            masks.append(keep)
+            rejected += [(float(a), r.segment, int(t)) for a, t in zip(r.trig_amps[~keep], r.trig_samples[~keep])]
+            if verbose:
+                print(f"[{WHO}] segment {r.segment}: {int(keep.sum())} of {len(keep)} triggers kept by the {metric} cut "
+                      f"({int((~keep).sum())} removed; {int(sat.sum())} saturated, "
+                      f"{'kept' if keep_saturated else 'removed'})")
+        clean = self.subset(masks)
+        rejected.sort(key=lambda x: -x[0])
+        clean.rejected = [(sg, t) for _, sg, t in rejected]
+        return clean
+
+    def subset(self, masks: Sequence[np.ndarray]) -> "FilterResults":
+        """The same results with only the triggers where masks[k] (one boolean array per segment) is True."""
+        from dataclasses import replace
+        out = []
+        for r, keep in zip(self, masks):
+            keep = np.asarray(keep, dtype=bool)
+            n = len(keep)
+            cut = lambda a: np.asarray(a)[keep] if len(a) == n else a
+            out.append(replace(r, trig_samples=r.trig_samples[keep], trig_amps=r.trig_amps[keep],
+                               trig_sigma=r.trig_sigma[keep], trig_chi2=cut(r.trig_chi2),
+                               trig_delta=cut(r.trig_delta), trig_delta_limit=cut(r.trig_delta_limit),
+                               trig_saturated=cut(r.trig_saturated), trig_amps_trunc=cut(r.trig_amps_trunc),
+                               info={k: cut(v) for k, v in r.info.items()}))
+        new = FilterResults(out, self.input_events, self.volts_per_code)
+        return new
+
+    CATEGORIES = ("pulse", "pileup", "glitch", "saturated", "bad", "edge")
+
+    def categorize(self, max_delta: float = 0.4, n_noise: float = 3.0, min_lr: Optional[float] = 25.0,
+                   min_snr2: float = 5.0, verbose: bool = True) -> Dict[str, int]:
+        """What each trigger is, after classify.classify(of, rec, res, glitch): stored as info["category"] and
+        counted. In this order:
+            saturated   clipped at the ADC full scale (chi2_triggers flags it): a real event, measure it with the
+                        truncated fit
+            glitch      the glitch template fits better than any pulse model: glitch_lr > min_lr (None: no glitch
+                        test; needs the glitch template in classify)
+            pulse       one pulse explains it: delta1 <= max(max_delta, n_noise x delta1_limit) (as shape_cut)
+            pileup      one pulse does not, two do: delta2 <= max(max_delta, n_noise x delta2_limit), and the second
+                        pulse is real: amp2 >= min_snr2 x amp_sigma
+            bad         none of these (a glitch without the glitch test, a shape nothing explains)
+            edge        too close to the start/end of the segment to fit
+        min_lr 25: the glitch model must be e^12.5 times more likely than the best pulse model."""
+        counts = {c: 0 for c in self.CATEGORIES}
+        for r in self:
+            I = r.info
+            if "delta1" not in I or len(I["delta1"]) != len(r.trig_samples):
+                raise ValueError("run classify(of, rec, res) first")
+            n = len(r.trig_samples)
+            cat = np.full(n, "bad", dtype=object)
+            ok1 = I["delta1"] <= np.fmax(max_delta, n_noise * I["delta1_limit"])
+            ok2 = (I["delta2"] <= np.fmax(max_delta, n_noise * I["delta2_limit"])) & \
+                  (I["amp2"] >= min_snr2 * I["amp_sigma"])
+            cat[ok2 & ~ok1] = "pileup"
+            cat[ok1] = "pulse"
+            if min_lr is not None and "glitch_lr" in I:
+                cat[I["glitch_lr"] > min_lr] = "glitch"
+            sat = np.asarray(r.trig_saturated, dtype=bool) if len(r.trig_saturated) == n else np.zeros(n, bool)
+            cat[sat] = "saturated"
+            cat[~np.isfinite(I["delta1"]) & ~sat] = "edge"
+            I["category"] = cat
+            for c in self.CATEGORIES:
+                counts[c] += int((cat == c).sum())
+        if verbose:
+            print(f"[{WHO}] categories: " + ", ".join(f"{c} {k}" for c, k in counts.items()))
+        return counts
+
+    def select(self, categories: Sequence[str] = ("pulse", "pileup", "saturated", "edge")) -> "FilterResults":
+        """Only the triggers of these categories (categorize() first). .rejected: the others, largest first."""
+        for r in self:
+            if "category" not in r.info:
+                raise ValueError("run res.categorize(...) first")
+        masks = [np.isin(r.info["category"], list(categories)) for r in self]
+        new = self.subset(masks)
+        rej = [(float(a), r.segment, int(t)) for r, m in zip(self, masks)
+               for a, t in zip(r.trig_amps[~m], r.trig_samples[~m])]
+        rej.sort(key=lambda x: -x[0])
+        new.rejected = [(s, t) for _, s, t in rej]
+        return new
+
+    def picks(self, category: str, n: Optional[int] = None) -> List[Tuple[int, int]]:
+        """[(segment, sample), ...] of the triggers of one category, largest first (for plot_filtered_events)."""
+        rows = [(float(a), r.segment, int(t)) for r in self
+                for a, t, c in zip(r.trig_amps, r.trig_samples, r.info.get("category", []))
+                if c == category]
+        rows.sort(key=lambda x: -x[0])
+        return [(s, t) for _, s, t in (rows if n is None else rows[:n])]
+
+    def with_refit(self, add_second: bool = True, tol_ms: float = 2.0) -> "FilterResults":
+        """The amplitudes measured by the right model: saturated -> the truncated fit (if done), pileup -> amp1 of
+        the two-pulse fit (the filter amplitude of a pulse with another one on it is off). add_second: the OTHER
+        pulse of each pile-up becomes a trigger too (category "pileup2", amplitude amp2), unless a trigger is already
+        within tol_ms of it: the filter's dead time had swallowed it."""
+        from dataclasses import replace
+        out = []
+        for r in self:
+            I = dict(r.info)
+            cat = I.get("category", np.full(len(r.trig_samples), "pulse", dtype=object))
+            amps = r.trig_amps.copy()
+            tr = np.asarray(r.trig_amps_trunc, dtype=float)
+            if len(tr) == len(amps):
+                amps = np.where(np.isfinite(tr), tr, amps)
+            pu = cat == "pileup"
+            if "amp1" in I:
+                amps[pu] = I["amp1"][pu]
+            if add_second and pu.any():
+                t2 = r.trig_samples[pu] + np.round(I["dt2_ms"][pu] * 1e-3 * r.rate).astype(np.int64)
+                a2 = I["amp2"][pu]
+                tol = tol_ms * 1e-3 * r.rate
+                new = [(t, a) for t, a in zip(t2, a2) if np.min(np.abs(r.trig_samples - t)) > tol]
+                if new:
+                    n, extra = len(r.trig_samples), len(new)
+                    tn = np.array([t for t, _ in new], dtype=np.int64)
+                    order = np.argsort(np.r_[r.trig_samples, tn], kind="stable")
+
+                    def grow(a):
+                        """a per-trigger array, with NaN / False / None at the added pulses, in time order"""
+                        a = np.asarray(a)
+                        if len(a) != n:
+                            return a
+                        if a.dtype.kind in "iuf":
+                            a, fill = a.astype(float), np.nan
+                        else:
+                            fill = False if a.dtype == bool else None
+                        return np.r_[a, np.full(extra, fill, dtype=a.dtype)][order]
+
+                    I = {k: grow(v) for k, v in I.items() if k != "category"}
+                    I["category"] = np.r_[np.asarray(cat, dtype=object), np.full(extra, "pileup2", dtype=object)][order]
+                    sig = np.r_[r.trig_sigma, np.full(extra, np.median(r.trig_sigma) if n else r.sigma)][order]
+                    out.append(replace(r, trig_samples=np.r_[r.trig_samples, tn][order],
+                                       trig_amps=np.r_[amps, [a for _, a in new]][order], trig_sigma=sig,
+                                       trig_chi2=grow(r.trig_chi2), trig_delta=grow(r.trig_delta),
+                                       trig_delta_limit=grow(r.trig_delta_limit),
+                                       trig_saturated=grow(r.trig_saturated), trig_amps_trunc=grow(r.trig_amps_trunc),
+                                       info=I))
+                    continue
+            out.append(replace(r, trig_amps=amps))
+        new_res = FilterResults(out, self.input_events, self.volts_per_code)
+        new_res.rejected = list(self.rejected)
+        return new_res
 
     @property
     def segments(self) -> List[int]:
@@ -299,6 +502,7 @@ class OptimumFilter:
                  verbose: bool = True) -> None:
         self.info_fraction = float(info_fraction)
         self.f_min = float(f_min)
+        self.noise_amplitudes: Optional[np.ndarray] = None             # filled by resolution_from()
         self.sigma_measured: float = float("nan")                      # filled by resolution_from()
         self.metadata: Dict[str, Any] = {}                             # free notes, kept by save()/load()
         self.template = np.asarray(template, dtype=np.float64)
@@ -397,6 +601,210 @@ class OptimumFilter:
         best = np.argmax(y[:, cols], axis=1)
         return y[np.arange(len(y)), cols[best]], lags[best]
 
+    def shape(self, windows: np.ndarray, noise_scale: Union[float, np.ndarray] = 1.0) -> Dict[str, np.ndarray]:
+        """How far each window is from `amplitude x template`: the fixed-shape template fit of the thesis (Eqs.
+        3.19-3.21: only the amplitude is free; the likelihood of Eq. 3.19 is maximal where this chi2 is minimal),
+        weighted by the noise spectrum, in frequency space over the band of the filter (0 < f <= f_max).
+
+        windows: shape (n, N) or (N,), in volts, the pulse where the template has it (peak at sample tau_M), as for
+        amplitude(). noise_scale: the noise of each window / the noise of the PSD (in amplitude, e.g. local sigma of
+        the filter output / sigma_theory): the data are often noisier than the PSD says, and then pure noise would
+        look like a bad shape.
+            A        = the filter amplitude (the best scale of the template)
+            R(f)     = X(f) - A S(f)                                    what the template does not explain
+            E(f)     = noise_scale^2 * N P(f) / (2 dt)                  expected |noise(f)|^2
+            chi2     = sum_f |R|^2 / E          (n_bins - 1 for pure noise: n_bins terms of mean 1, A fitted)
+            SNR^2    = sum_f |A S|^2 / E        the signal energy in the same units (the matched-filter SNR^2 / 2)
+            delta^2  = (chi2 - (n_bins - 1)) / SNR^2
+        delta is the shape error as a FRACTION OF THE PULSE (your 1 + delta^2 SNR^2 <s^2>, in frequency space): the
+        part of the event the template does not explain, relative to the event itself. It does not depend on the
+        amplitude (a 1 V and a 10 mV pulse with the same 5 % mismatch both give 0.05) nor on the window length
+        (numerator and denominator are both sums over the whole window). ~0: the template shape; ~0.5-1: another shape.
+        Noise limit: delta cannot be measured below ~ n_bins^(1/4) / SNR (the scatter of chi2 on pure noise is
+        sqrt(n_bins)); small events are therefore uncertain, compare delta with delta_limit.
+        Returns a dict of arrays: amp [V], chi2, chi2_red, snr, delta (0 if chi2 is below the noise mean), delta_limit."""
+        x = np.atleast_2d(np.asarray(windows, dtype=np.float64))
+        n = x.shape[1]
+        if n > self.N:
+            raise ValueError(f"windows of {n} samples, the filter has N = {self.N}: cut them to N")
+        if n < self.N:                                                  # as output(): continue at the window's end
+            end = np.median(x[:, -max(1, n // 10):], axis=1, keepdims=True)
+            x = np.concatenate([x, np.broadcast_to(end, (len(x), self.N - n))], axis=1)
+        X = np.fft.rfft(x, axis=1)[:, self.band]
+        S, P, w = self.S[self.band], self.P[self.band], self.w[self.band]
+        amp = np.sum(w * np.real(np.conj(S) * X) / P, axis=1) / np.sum(w * np.abs(S) ** 2 / P)
+        scale2 = np.broadcast_to(np.asarray(noise_scale, dtype=np.float64) ** 2, amp.shape)[:, None]
+        E = scale2 * (self.N * P / (2 * self.dt))[None, :]
+        nb = int(self.band.sum())
+        chi2 = np.sum(np.abs(X - amp[:, None] * S) ** 2 / E, axis=1)
+        snr2 = amp ** 2 * np.sum(np.abs(S)[None, :] ** 2 / E, axis=1)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            delta = np.sqrt(np.clip((chi2 - (nb - 1)) / snr2, 0.0, None))
+            limit = nb ** 0.25 / np.sqrt(snr2)
+        return dict(amp=amp, chi2=chi2, chi2_red=chi2 / max(1, nb - 1), snr=np.sqrt(snr2), delta=delta,
+                    delta_limit=limit)
+
+    def chi2_triggers(self, rec: Union[SegmentLike, Recording], res: "FilterResults",
+                      batch: int = 2000, noise: Optional[str] = "segment",
+                      saturation_code: Optional[int] = None, min_clipped: int = 3) -> List[np.ndarray]:
+        """shape() of every trigger of `res` (apply's result on `rec`): the window of N samples with the trigger at
+        tau_M, read from the raw data. Stores, aligned with trig_samples / trig_amps, res.of(segment).trig_delta (the
+        shape error, a fraction of the pulse), .trig_delta_limit (its noise limit) and .trig_chi2 (reduced chi2);
+        returns the deltas, one array per segment. NaN for a trigger too close to the start or end of its segment.
+        noise: the noise level the shape is measured against, as the filter output's sigma / sigma_theory (the data
+        are ~1.3x noisier than the PSD, and that alone would look like a bad shape):
+        saturation_code / min_clipped: a trigger is SATURATED (res.of(seg).trig_saturated) when at least min_clipped
+            samples of its window reach saturation_code, the ADC full scale (default: the largest code of the
+            segment; it only counts if min_clipped samples sit there, as on a clipped, flat top). A clipped pulse
+            does not have the template's shape (its delta is large) although it is a real event, and its amplitude
+            is not reliable: shape_cut keeps them apart (keep_saturated).
+            "segment" (default)  the resolution of the segment (res.sigma: median local sigma of the hour)
+            "trigger"            the local sigma at each trigger (follows noisy periods, but large pulses nearby
+                                 inflate it, and then shapes look better than they are)
+            None                 the PSD as it is
+
+            res = of.apply(rec, events, k=8)
+            of.chi2_triggers(rec, res)
+            plot_chi2(res, mark=res.filter_only(10))"""
+        from .recording import Recording as _Rec, as_segment
+        out = []
+        for r in res:
+            seg = rec.segment(r.segment) if isinstance(rec, _Rec) else as_segment(rec)
+            starts = np.asarray(r.trig_samples, dtype=np.int64) - self.tau_M
+            chi, dl, lim = (np.full(len(starts), np.nan) for _ in range(3))
+            sat = np.zeros(len(starts), dtype=bool)
+            top = int(np.max(seg.codes)) if saturation_code is None else int(saturation_code)
+            inside = np.flatnonzero((starts >= 0) & (starts + self.N <= seg.n_samples))
+            if noise == "segment":
+                scale = np.full(len(starts), r.sigma / self.sigma_theory)
+            elif noise == "trigger":
+                scale = np.asarray(r.trig_sigma, dtype=np.float64) / self.sigma_theory
+            elif noise is None:
+                scale = np.ones(len(starts))
+            else:
+                raise ValueError(f"noise must be 'segment', 'trigger' or None, not {noise!r}")
+            for b in range(0, len(inside), batch):
+                ix = inside[b:b + batch]
+                w = np.stack([np.asarray(seg.codes[a:a + self.N], dtype=np.float64) for a in starts[ix]])
+                sat[ix] = (w >= top).sum(axis=1) >= min_clipped
+                m = self.shape(w * seg.volts_per_code, scale[ix])
+                chi[ix], dl[ix], lim[ix] = m["chi2_red"], m["delta"], m["delta_limit"]
+            r.trig_chi2, r.trig_delta, r.trig_delta_limit, r.trig_saturated = chi, dl, lim, sat
+            out.append(dl)
+        log(WHO, f"shape of {sum(len(c) for c in out):,} triggers: median delta "
+                 f"{np.nanmedian(np.concatenate(out)) if out else np.nan:.2f}; "
+                 f"{sum(int(r.trig_saturated.sum()) for r in res)} saturated (clipped at the ADC full scale)", self.verbose)
+        return out
+
+    def truncated_fit(self, seg: SegmentLike, sample: int, limit_v: Optional[float] = None,
+                      top_code: Optional[int] = None, margin_codes: int = 2, level: float = 0.5,
+                      iterations: int = 30) -> Dict[str, Any]:
+        """Template fit of ONE pulse using only the samples below a truncation level (thesis §3.4, Fig. 3.20): for
+        pulses clipped at the ADC full scale, whose flat top the template cannot fit.
+
+            y(t) = A * template(t - shift) + b0 + b1 * t        on the samples kept, least squares
+
+        The shape is the template's: only A and the baseline (offset + slope: the thesis's polynomial baseline,
+        Eq. 3.22, to first order) are fitted. The TIME is not free: once the top is cut, mostly the exponential tail
+        is left, and for an exponential a shift in time is the same as a change of height, so a free shift makes
+        the amplitude arbitrary. The time comes from the RISING EDGE instead, which is below the cut: for an
+        amplitude A the template must cross the height L = level x (the truncation height) when the data cross
+        it. shift(A) follows; A is refitted with it until it converges.
+        seg, sample: the segment and the trigger sample (where the filter put the peak).
+        Samples LEFT OUT: those within margin_codes of the clipping code top_code (default: the largest code of the
+        segment), and, if limit_v is given, those more than limit_v [V] above the baseline: use it to fit only where
+        the detector is still linear (the thesis truncates at 0.6 V on its detector).
+        The template is used without the zeros the filter padded it with (its first n_template samples).
+        Returns dict: amp [V] (peak of the fitted template above the baseline), shift [samples, fractional], rms [V]
+        of the residual on the kept samples, noise [V] (rms before the pulse), n_used, n_cut (samples left out),
+        start (segment sample of the window start), model (fitted curve, V), mask (samples used), converged."""
+        from .recording import as_segment
+        seg = as_segment(seg)
+        s = self.template[:self.n_template]
+        n, tau = len(s), self.tau_M
+        a0 = int(sample) - tau
+        nan = dict(amp=np.nan, shift=np.nan, rms=np.nan, noise=np.nan, n_used=0, n_cut=0, start=a0,
+                   model=np.zeros(0), mask=np.zeros(0, dtype=bool), converged=False)
+        if a0 < 0 or a0 + n > seg.n_samples:
+            return nan
+        c = np.asarray(seg.codes[a0:a0 + n]).astype(np.int64)
+        y = c * seg.volts_per_code
+        top = int(np.max(seg.codes)) if top_code is None else int(top_code)
+        onset = int(np.argmax(s > 0.02))                                 # template onset [sample]
+        pre = max(10, onset - int(0.002 * self.rate))                    # samples before the pulse
+        base = float(np.median(y[:pre]))
+        mask = c < top - margin_codes
+        if limit_v is not None:
+            mask &= (y - base) < limit_v
+        trunc_h = min((top - margin_codes) * seg.volts_per_code - base, limit_v if limit_v is not None else np.inf)
+        h_data = float(np.max(y[mask][pre:] - base)) if mask[pre:].any() else 0.0
+        L = level * min(trunc_h, h_data)                                 # the height where the edges are matched
+        k_peak = int(np.argmax(s))
+        above = np.flatnonzero(y[pre:] - base >= L)                     # the data's rising edge crosses L
+        if len(above) == 0:
+            return nan
+        k = pre + int(above[0])
+        y0, y1 = y[k - 1] - base, y[k] - base
+        t_data = (k - 1) + (L - y0) / (y1 - y0) if y1 != y0 else float(k)
+        idx = np.arange(n, dtype=float)
+        tt = idx / n
+
+        def shifted(sh: float) -> np.ndarray:
+            return np.interp(idx - sh, idx, s, left=0.0, right=float(s[-1]))
+
+        def fit(sh: float) -> Tuple[np.ndarray, np.ndarray]:
+            X = np.column_stack([shifted(sh), np.ones(n), tt])
+            coef, *_ = np.linalg.lstsq(X[mask], y[mask], rcond=None)
+            return coef, X @ coef
+
+        sh, converged = 0.0, False
+        coef, model = fit(sh)
+        for _ in range(iterations):
+            A = float(coef[0])
+            if not A > L:                                                # the template would never reach L
+                break
+            r = s[:k_peak + 1]                                           # the template's rising edge
+            j = int(np.argmax(r >= L / A))
+            t_tpl = (j - 1) + (L / A - r[j - 1]) / (r[j] - r[j - 1]) if j > 0 and r[j] != r[j - 1] else float(j)
+            new = t_data - t_tpl
+            coef, model = fit(new)
+            if abs(new - sh) < 1e-3 and abs(coef[0] - A) < 1e-6 * abs(A):
+                sh, converged = new, True
+                break
+            sh = new
+        res = y[mask] - model[mask]
+        return dict(amp=float(coef[0]), shift=float(sh), rms=float(np.sqrt(np.mean(res ** 2))),
+                    noise=float(np.std(y[:pre] - model[:pre])), n_used=int(mask.sum()), n_cut=int((~mask).sum()),
+                    start=a0, model=model, mask=mask, converged=converged)
+
+    def truncated_fit_triggers(self, rec: Union[SegmentLike, Recording], res: "FilterResults",
+                               only_saturated: bool = True, **kw: Any) -> List[np.ndarray]:
+        """truncated_fit of the triggers of `res`: the saturated ones (trig_saturated, from chi2_triggers: run it
+        first) or, only_saturated=False, all of them (slow; to check the method on unclipped pulses). Stores the
+        amplitudes in res.of(segment).trig_amps_trunc (NaN where not fitted) and returns them, one array per segment.
+        kw: as truncated_fit (limit_v, search_s, ...). Then res.with_refit(add_second=False) uses them as the amplitudes.
+
+            of.chi2_triggers(rec, res)                   # finds the saturated triggers
+            of.truncated_fit_triggers(rec, res)          # fits them
+            res_t = res.with_refit(add_second=False)      # their amplitudes replaced
+            plot_truncated_fits(rec, of, res)            # check the fits by eye"""
+        from .recording import Recording as _Rec, as_segment
+        out = []
+        for r in res:
+            seg = rec.segment(r.segment) if isinstance(rec, _Rec) else as_segment(rec)
+            if only_saturated and len(r.trig_saturated) != len(r.trig_samples):
+                raise ValueError("no saturation flags yet: run of.chi2_triggers(rec, res) first")
+            todo = np.flatnonzero(r.trig_saturated) if only_saturated else np.arange(len(r.trig_samples))
+            amps = np.full(len(r.trig_samples), np.nan)
+            for i in todo:
+                amps[i] = self.truncated_fit(seg, int(r.trig_samples[i]), **kw)["amp"]
+            r.trig_amps_trunc = amps
+            out.append(amps)
+            for i in todo:
+                log(WHO, f"  segment {r.segment}, {r.trig_samples[i] / r.rate:9.2f} s: filter {r.trig_amps[i] * 1e3:8.1f} mV, "
+                         f"truncated fit {amps[i] * 1e3:8.1f} mV", self.verbose)
+        return out
+
     def response(self) -> np.ndarray:
         """The filter output y(t) for the template itself. Must be 1 at t = tau_M and maximal there."""
         return self.output(self.template)[0]
@@ -406,6 +814,7 @@ class OptimumFilter:
         with Step(WHO, f"filter on {len(noise_windows):,} noise windows", self.verbose):
             a = self.amplitude(noise_windows)
         self.sigma_measured = float(a.std())
+        self.noise_amplitudes = np.asarray(a, dtype=np.float32)        # one sample per empty window: plot_resolution
         log(WHO, f"  resolution on noise: measured {self.sigma_measured * 1e6:.1f} uV, "
                  f"expected {self.sigma_theory * 1e6:.1f} uV (ratio {self.sigma_measured / self.sigma_theory:.2f}); "
                  f"mean {a.mean() * 1e6:+.1f} uV (should be ~0)", self.verbose)
@@ -419,8 +828,13 @@ class OptimumFilter:
         h = np.fft.irfft(self.H, n=self.N)
         return h[(self.tau_M - np.arange(self.N)) % self.N]
 
+    # float32 (default) or float64 arithmetic in filter()/apply(). float32 with the chunk mean removed differs from
+    # float64 by <= 0.12 uV (1e-4 of sigma) and is ~2x faster; with overlap-add, 5x faster than before (2.6 -> 0.5 s
+    # per hour of 25 kS/s data on 8 threads). of.precision = "float64" to compare.
+    precision: str = "float32"
+
     def filter(self, rec: Union[SegmentLike, Recording], segments: Optional[Sequence[int]] = None,
-               start_s: float = 0.0, stop_s: Optional[float] = None, chunk_s: float = 300.0,
+               start_s: float = 0.0, stop_s: Optional[float] = None, chunk_s: float = 30.0,
                n_workers: Optional[int] = 4) -> Union[FilteredStream, List[FilteredStream]]:
         """Apply the filter along the data: a sliding window, i.e. a correlation of the signal with kernel(), by FFT,
         chunk by chunk (overlapping by N), in threads. Returns the filter output at every sample (FilteredStream).
@@ -439,7 +853,7 @@ class OptimumFilter:
     def apply(self, rec: Union[SegmentLike, Recording], events: Optional[Sequence[Any]] = None,
               segments: Optional[Sequence[int]] = None, k: float = 8.0, search_s: float = 0.002,
               mirror: bool = True, processes: int = 1, n_workers: Optional[int] = None,
-              start_s: float = 0.0, stop_s: Optional[float] = None, chunk_s: float = 300.0) -> FilterResults:
+              start_s: float = 0.0, stop_s: Optional[float] = None, chunk_s: float = 30.0) -> FilterResults:
         """Filter a whole recording and keep, per segment, only what the analysis needs (FilterResult): the filter
         amplitude of every given event, the triggers on the filtered signal at k x its local sigma, the mirror
         triggers (noise) and the resolution. The filtered streams are dropped (360 MB per hour).
@@ -452,9 +866,10 @@ class OptimumFilter:
             res.report()      # one line per segment
 
         Parallel: each segment is cut into chunks of chunk_s, filtered by THREADS on all the cores (the FFT runs in
-        parallel), one segment after the other. processes=P > 1 instead runs P segments at once, one per PROCESS
+        parallel), one segment after the other. Each chunk is convolved by overlap-add in float32 (of.precision):
+        0.5 s per hour of data instead of 2.6 s with one big float64 FFT per chunk (measured, 8 threads, Dec 2026). processes=P > 1 instead runs P segments at once, one per PROCESS
         (each reopens its file, memory-mapped; limited by free memory, ~2.5 x 4 bytes per sample each), with the
-        cores split between them. Measured on 12 h of 25 kS/s data (10 cores): 24 s for every mix from 1 process x
+        cores split between them. Measured on 12 h of 25 kS/s data (10 cores, with the former big float64 FFTs): 24 s for every mix from 1 process x
         10 threads to 4 x 2, 36 s for 10 x 1. The work is limited by MEMORY BANDWIDTH (~360 MB per hour through
         conversions, FFTs and peak searches, all cores share it), not by the CPU, so processes do not help here;
         the option stays for machines with more memory channels.
@@ -470,6 +885,9 @@ class OptimumFilter:
             segs = [rec.segment(i) for i in idx]
         else:
             segs = [as_segment(rec)]
+        from .pretrigger import Events
+        if isinstance(events, Events):                                   # one Segment, its Events
+            events = [events]
         evs: List[Any] = list(events) if events is not None else [None] * len(segs)
         if len(evs) != len(segs):
             raise ValueError(f"{len(evs)} Events for {len(segs)} segments: one Events per segment")
@@ -516,7 +934,7 @@ class OptimumFilter:
             raise ValueError(f"the filter was built at {self.rate:,.3f} S/s, the data are at {seg.rate:,.3f} S/s: "
                              f"build a filter for this rate")
         N, tau = self.N, int(np.argmax(self.template))
-        q = self.kernel()
+        q = self._reversed_kernel()
         a0 = max(0, seg.s2n(start_s) - tau)                              # first window start
         stop = seg.n_samples if stop_s is None else min(seg.n_samples, seg.s2n(stop_s))
         n_out = max(0, stop - N - a0 + 1)                                # windows fully inside [a0, stop)
@@ -528,8 +946,7 @@ class OptimumFilter:
 
         def one(c: int) -> None:                                         # windows starting at a0 + c .. a0 + c + m - 1
             m = min(step, n_out - c)
-            x = seg.window(a0 + c, m + N - 1, volts=True)
-            out[c:c + m] = fftconvolve(x, q[::-1], mode="valid")         # correlation with the kernel
+            out[c:c + m] = self._convolve(seg.codes[a0 + c:a0 + c + m + N - 1], seg.volts_per_code, q)
         with Step(WHO, f"filter {seg.name} segment {seg.index}: {n_out / seg.rate / 60:.1f} min "
                        f"({len(starts)} chunks)", self.verbose):
             thread_map(one, starts, n_workers)
@@ -537,6 +954,20 @@ class OptimumFilter:
         return FilteredStream(out, a0 + tau, seg.rate, seg.index, sigma, seg.name,
                               dict(N=N, tau_M=tau, f_max=self.f_max))
 
+    def _reversed_kernel(self) -> np.ndarray:
+        """kernel() reversed (correlation = convolution with the reversed kernel), in self.precision."""
+        return self.kernel()[::-1].astype(np.float32 if self.precision == "float32" else np.float64)
+
+    @staticmethod
+    def _convolve(codes: np.ndarray, volts_per_code: float, q: np.ndarray) -> np.ndarray:
+        """The filter output [V] of every window fully inside `codes` (len(codes) - N + 1 values). q: _reversed_kernel().
+        float32 is precise because the mean is removed first (exact: the kernel sums to 0)."""
+        x: np.ndarray = np.asarray(codes).astype(q.dtype)
+        x -= x.mean(dtype=np.float64).astype(q.dtype)
+        x *= np.asarray(volts_per_code, dtype=q.dtype)
+        return oaconvolve(x, q, mode="valid")                            # overlap-add: small FFTs that stay in cache
+
+    # ------------------------------------------------------------------------------------------------ one pass
     # ------------------------------------------------------------------------------------------------ files
     def save(self, path: Union[str, Path], **metadata: Any) -> Path:
         """Write the filter to `path` (.npz). What is stored is what DEFINES it, so it can be rebuilt exactly:
@@ -598,6 +1029,11 @@ def _apply_one(of: OptimumFilter, seg: Any, events: Any, k: float, search_s: flo
                start_s: float, stop_s: Optional[float], chunk_s: float) -> FilterResult:
     """Filter one segment and keep the results (OptimumFilter.apply)."""
     fs = of._filter_segment(seg, start_s, stop_s, chunk_s, threads)
+    return _results(fs, seg, events, k, search_s, mirror)
+
+
+def _results(fs: FilteredStream, seg: Any, events: Any, k: float, search_s: float, mirror: bool) -> FilterResult:
+    """What the analysis keeps of a filtered segment: event amplitudes, triggers, mirror triggers, resolution."""
     if events is not None:
         amp, pos = fs.at(np.asarray(events.peaks), search_s)
     else:

@@ -1,0 +1,22 @@
+// Optimum filter for the 2 h calibration run (Usource), channel ai9. Relative paths: from THIS file.
+//   optimum_filter build configs/calibration_2h.jsonc
+//   optimum_filter apply results/filters/calibration_2h/filter.npz configs/calibration_2h.jsonc
+// Each writes its log and figures in its folder (build_dir, apply_dir); open the results with analyze_results.ipynb
+// Every key and what it does: optimum_filter/config_template.jsonc. Keys left out take their default.
+{
+  "recording": {
+    "daq_run": "../../../../../../../data/NTD_Qubit/NTD/calibration_NTD/calibration_test_source_2h",
+    "channel": "ai9",
+    "name": "calibration Usource 2h"
+  },
+  "analysis": {             // only what differs from the defaults (optimum_filter/config_template.jsonc)
+    "segments": "all",
+    "N": 8200,               // filter window [samples] = 328 ms at 25 kS/s
+    "n_workers": 8,
+    "pretrigger": {"k": 8, "max_width_ms": 30},
+    "apply": {"trigger_k": 10}
+  },
+  "output_dir": "../results/calibration_2h",
+  "build_dir": "../results/filters/calibration_2h",    // the filter, its build log and figures
+  "apply_dir": "../results/calibration_2h/apply"       // results.h5, apply log and figures
+}

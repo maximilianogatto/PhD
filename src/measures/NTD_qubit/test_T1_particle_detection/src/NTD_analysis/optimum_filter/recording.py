@@ -234,6 +234,38 @@ class Recording:
         if verbose:
             self.report()
 
+    @classmethod
+    def merge(cls, recordings: Sequence["Recording"], name: Optional[str] = None, verbose: bool = True) -> "Recording":
+        """Several recordings as ONE: all their segments one after the other, renumbered 0, 1, 2, ... (the 24 h of
+        run A are segments 0-23, run B's 24-47, ...). Nothing is copied: the segments stay memory-mapped. The runs
+        must share the sampling rate, the code -> volt scale and the data type, else the heights would not compare.
+
+            free = Recording.merge([rec_a, rec_b, rec_c], name="free")
+            events = pretrigger.run(free)                 # one SegmentEvents for the 72 h"""
+        recs = list(recordings)
+        if not recs:
+            raise ValueError("Recording.merge: no recordings")
+        ref = recs[0]
+        for r in recs[1:]:
+            if not (np.isclose(r.rate, ref.rate) and np.isclose(r.volts_per_code, ref.volts_per_code)
+                    and np.isclose(r.offset_v, ref.offset_v) and r.dtype == ref.dtype):
+                raise ValueError(f"cannot merge {r.name} ({r.rate:,.1f} S/s, {r.volts_per_code * 1e6:.3f} uV/code, "
+                                 f"{r.offset_v:+g} V, {r.dtype.str}) with {ref.name} ({ref.rate:,.1f} S/s, "
+                                 f"{ref.volts_per_code * 1e6:.3f} uV/code, {ref.offset_v:+g} V, {ref.dtype.str})")
+        old = [s for r in recs for s in r]
+        merged = cls([s.codes for s in old], rate=ref.rate, volts_per_code=ref.volts_per_code, offset_v=ref.offset_v,
+                     name=name or " + ".join(r.name for r in recs), verbose=False)
+        for new, o in zip(merged, old):
+            new.file = o.file                                             # keep the file names for the report
+        merged.verbose = verbose
+        if verbose:
+            first = 0
+            for r in recs:
+                print(f"[{WHO}] merge: segments {first}-{first + len(r) - 1} = {r.name}")
+                first += len(r)
+            merged.report()
+        return merged
+
     # -------------------------------------------------------------------------------------------- segments
     def segment(self, i: int) -> Segment:
         """Segment i (its key in self.segments)."""

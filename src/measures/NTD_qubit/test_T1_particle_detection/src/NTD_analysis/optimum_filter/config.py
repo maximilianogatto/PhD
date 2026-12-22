@@ -1,7 +1,7 @@
 """Configuration file: what to read, how to analyse it, where to write, and free metadata.
 
 Four sections, nothing else (unknown keys are an error, so a typo does not pass silently):
-recording (how to read the data), analysis (every parameter), output_dir, metadata (free).
+recording (how to read the data), analysis (every parameter), output_dir, build_dir, apply_dir, metadata (free).
 
 config_template.jsonc, next to this file, is the commented example: every key with what it does. It is JSON WITH
 COMMENTS: `//` comments are allowed in any config and removed when it is read. Config.save writes plain JSON.
@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple, Type, Union
@@ -21,8 +22,17 @@ import numpy as np
 
 #: a file path, as a string or a pathlib.Path
 PathLike = Union[str, Path]
-#: analysis.segments: a list of file indices, one index, or "all"
-Segments = Union[List[int], int, str]
+#: analysis.segments: "all", one index, a slice "0:10" (as Python: 0..9), or a list of indices and slices
+Segments = Union[List[Union[int, str]], int, str]
+#: the "analysis" section, grouped by the module each setting belongs to (keys outside a group: the general ones).
+#: A config may also give any of them flat, directly in "analysis".
+GROUPS: Dict[str, Tuple[str, ...]] = {
+    "pretrigger": ("k", "sigma", "window_s", "distance_s", "chunk_s", "sigma_window_s", "max_width_ms"),  # pretrigger.py
+    "noise": ("margin_before", "margin_after", "n_std", "two_sided", "references"),            # noise_layout_maker.py
+    "template": ("min_snr", "n_best", "max_shape_dev", "refine"),             # pulse_fit.py, peak_layout_maker.py
+    "filter": ("info_fraction", "n_noise_check"),                                                # optimum_filter.py
+    "apply": ("trigger_k",),                                                             # optimum_filter.apply
+}
 #: the commented example config: every key with what it does (python -m optimum_filter template copies it)
 TEMPLATE_PATH = Path(__file__).with_name("config_template.jsonc")
 
@@ -30,7 +40,10 @@ TEMPLATE_PATH = Path(__file__).with_name("config_template.jsonc")
 # ======================================================================================================= sections
 @dataclass
 class RecordingConfig:
-    """How to READ the data."""
+    """How to READ the data: daq_run + channel (a DAQ long-run folder: the rest comes from its manifest), or files,
+    rate, datatype and volts_per_code by hand."""
+    daq_run: Optional[str] = None                   # a DAQ long-run folder (manifest.jsonl), relative to the config
+    channel: Optional[str] = None                   # its channel to analyse, e.g. "ai9"
     files: List[str] = field(default_factory=list)  # binary files, one per segment, in time order (relative to the config)
     rate: float = 1.0                               # samples per second
     datatype: str = "<u4"                           # numpy dtype with byte order: <u4 uint32, <u2 uint16, <i2 int16, <f4 float32
@@ -51,7 +64,7 @@ class AnalysisConfig:
     sigma: str = "std"                   # how sigma is measured: "std" (simple) or "mad" (robust against pulses)
     window_s: float = 0.5                # local-baseline block [s]: long compared with a pulse, short compared with the drift
     distance_s: float = 0.2              # minimum time between two triggers [s]; of two closer pulses the larger is kept
-    chunk_s: float = 300.0               # the stream is processed in chunks of this length [s]; sets the memory used
+    chunk_s: float = 100.0               # the stream is processed in chunks of this length [s]; sets the memory used
     sigma_window_s: Optional[float] = 5.0    # local sigma over this span (median of 0.5 s blocks); None: one per chunk
     max_width_ms: Optional[float] = 15.0     # drop triggers wider than this [ms] (slow noise humps); None: no cut
     # ---- noise layout
@@ -61,48 +74,63 @@ class AnalysisConfig:
     references: Dict[str, float] = field(default_factory=lambda: {"mains": 50.0, "pulse tube": 1.4})  # known sources [Hz] to name the noise lines
     two_sided: bool = True               # True: the band mean +- n_std * std; False: only std < mean + n_std * std
     # ---- speed
-    n_workers: Optional[int] = 4         # threads for the pre-trigger chunks and the noise-window batches; None = all cores
-    # ---- peak layout
-    pre_fraction: float = 0.25           # where the pulse maximum sits in the window (0.25 = a quarter of the way in)
-    quantiles: List[float] = field(default_factory=lambda: [0.1, 0.9])  # template from pulses between these amplitude quantiles
-    keep_ms: Optional[List[float]] = field(default_factory=lambda: [10.0, 40.0])  # [before, after] the peak [ms]; zero outside; None = no cut
-    refine: int = 1                      # passes of re-alignment of the pulses by cross-correlation with the template
+    n_workers: Optional[int] = 4         # parallel workers for every step (threads; processes for the pulse fits); None = all cores
+    # ---- template: the best fitted pulses of all the segments
+    min_snr: float = 20.0                # fit only events >= this x their local sigma (template candidates)
+    n_best: int = 10                     # pulses in the template: the best of ALL the segments
+    max_shape_dev: Optional[float] = 0.3     # drop fits whose rise/decay times deviate more than this from the median
+    refine: int = 3                      # passes of re-alignment of the pulses by cross-correlation with the template
+    bins: int = 150                      # histogram bins (log-spaced) of the figures
     # ---- optimum filter
     info_fraction: float = 0.999         # filter band: the frequencies holding this fraction of |S|^2 / P_noise
     n_noise_check: int = 3000            # noise windows used to measure the resolution
-    # ---- apply a saved filter
-    filter_file: Optional[str] = None    # a filter saved with OptimumFilter.save (.npz): `run` loads it instead of
-                                         # building one from the data (relative to the config file); None: build it
-    search_ms: float = 2.0               # event amplitude = largest filter output within +- this of the event [ms]
-    trigger_k: Optional[float] = 10.0    # triggers ON THE FILTERED SIGNAL: threshold in units of the local noise of the
-                                         # filter output (dead time one window, mirror test for the noise); None: off
+    # ---- apply
+    trigger_k: float = 10.0              # triggers ON THE FILTERED SIGNAL: threshold in units of the local noise of the
+                                         # filter output (dead time one window, mirror test for the noise)
 
 
 @dataclass
 class Config:
     recording: RecordingConfig
     analysis: AnalysisConfig = field(default_factory=AnalysisConfig)
-    output_dir: str = "results"                                                # where `run` writes (relative to the config)
+    output_dir: str = "results"                                                # base of build_dir / apply_dir (relative to the config)
     metadata: Dict[str, Any] = field(default_factory=dict)                     # free: channel, range, bits, origin, ...
     path: Optional[Path] = field(default=None, repr=False, compare=False)      # the file it was read from (not saved)
+    build_dir: Optional[str] = None      # `build` writes filter.npz, its log and figures here (None: <output_dir>/build)
+    apply_dir: Optional[str] = None      # `apply` writes its results, log and figures here (None: <output_dir>/apply)
 
     # -------------------------------------------------------------------------------------------- reading
     @classmethod
     def load(cls, path: PathLike) -> Config:
         path = Path(path)
-        d = json.loads(strip_comments(path.read_text()))
-        unknown = set(d) - {"recording", "analysis", "output_dir", "metadata"}
+        d = json.loads(re.sub(r",(\s*[}\]])", r"\1", strip_comments(path.read_text())))   # a trailing comma is fine
+        unknown = set(d) - {"recording", "analysis", "output_dir", "build_dir", "apply_dir", "metadata"}
         if unknown:
             raise KeyError(f"{path.name}: unknown sections {sorted(unknown)}")
         rec = _section(RecordingConfig, d.get("recording"), path.name, "recording")
-        rec.files = [os.path.abspath(path.parent / f) for f in
-                     ([rec.files] if isinstance(rec.files, str) else rec.files)]
+        meta = d.get("metadata") or {}
+        if rec.daq_run:                                                   # the DAQ manifest says how to read it
+            from .daq import config_from_daq_run
+            if rec.files:
+                raise ValueError(f"{path.name}: give recording.daq_run or recording.files, not both")
+            if not rec.channel:
+                raise ValueError(f"{path.name}: recording.daq_run needs recording.channel (e.g. \"ai9\")")
+            rec.daq_run = os.path.abspath(path.parent / rec.daq_run)
+            daq = config_from_daq_run(rec.daq_run, channel=rec.channel)
+            r = daq.recording
+            rec.files, rec.rate, rec.datatype, rec.volts_per_code = r.files, r.rate, r.datatype, r.volts_per_code
+            if rec.name == RecordingConfig.name:
+                rec.name = r.name
+            meta = {**daq.metadata, **meta}                                # what the config says wins
+        else:
+            rec.files = [os.path.abspath(path.parent / f) for f in
+                         ([rec.files] if isinstance(rec.files, str) else rec.files)]
         out = d.get("output_dir") or "results"
         out = os.path.abspath(path.parent / out)
-        ana = _section(AnalysisConfig, d.get("analysis"), path.name, "analysis")
-        if ana.filter_file:                                               # relative to the config file
-            ana.filter_file = os.path.abspath(path.parent / ana.filter_file)
-        return cls(rec, ana, out, d.get("metadata") or {}, path)
+        ana = _section(AnalysisConfig, _flatten(d.get("analysis"), path.name), path.name, "analysis")
+        dirs = {k: os.path.abspath(path.parent / d[k]) if d.get(k) else os.path.join(out, k.split("_")[0])
+                for k in ("build_dir", "apply_dir")}
+        return cls(rec, ana, out, meta, path, **dirs)
 
     # -------------------------------------------------------------------------------------------- writing
     def save(self, path: PathLike) -> Path:
@@ -112,11 +140,16 @@ class Config:
         path.parent.mkdir(parents=True, exist_ok=True)
         base = path.parent.resolve()
         rec = asdict(self.recording)
-        rec["files"] = [_rel(f, base) for f in self.recording.files]
-        ana = asdict(self.analysis)
-        if ana.get("filter_file"):
-            ana["filter_file"] = _rel(ana["filter_file"], base)
+        if rec["daq_run"]:                                                # the manifest has the rest
+            rec = dict(daq_run=_rel(rec["daq_run"], base), channel=rec["channel"], name=rec["name"])
+        else:
+            del rec["daq_run"], rec["channel"]
+            rec["files"] = [_rel(f, base) for f in self.recording.files]
+        ana = _grouped(asdict(self.analysis))
         d = dict(recording=rec, analysis=ana, output_dir=_rel(self.output_dir, base), metadata=self.metadata)
+        for k in ("build_dir", "apply_dir"):
+            if getattr(self, k):
+                d[k] = _rel(getattr(self, k), base)
         path.write_text(json.dumps(d, indent=2) + "\n")
         return path
 
@@ -154,16 +187,23 @@ class Config:
         self.segment_list()                                                   # raises on a bad selection
 
     def segment_list(self) -> List[int]:
-        """analysis.segments as a list of file indices ("all", one number or a list)."""
+        """analysis.segments as a list of file indices: "all", one number, a slice "0:10" / "::2" / "-3:" (as
+        Python: "0:10" = 0..9), or a list of numbers and slices, e.g. [0, "5:8"] = [0, 5, 6, 7]."""
         seg, n = self.analysis.segments, len(self.recording.files)
-        if seg == "all":
-            out = list(range(n))
-        elif isinstance(seg, int):
-            out = [seg]
-        elif isinstance(seg, (list, tuple)):
-            out = list(seg)
-        else:
-            raise TypeError(f"analysis.segments must be a list, a number or \"all\", not {seg!r}")
+
+        def one(x: Any) -> List[int]:
+            if x == "all":
+                return list(range(n))
+            if isinstance(x, str) and ":" in x:
+                parts = x.split(":")
+                if len(parts) > 3:
+                    raise ValueError(f"analysis.segments: {x!r} is not a slice like \"0:10\" or \"0:10:2\"")
+                return list(range(n))[slice(*(int(p) if p.strip() else None for p in parts))]
+            if isinstance(x, int):
+                return [x]
+            raise TypeError(f"analysis.segments: {x!r} is not \"all\", a number or a slice like \"0:10\"")
+
+        out = [i for x in (seg if isinstance(seg, (list, tuple)) else [seg]) for i in one(x)]
         bad = [i for i in out if not (isinstance(i, int) and 0 <= i < n)]
         if bad or not out:
             raise IndexError(f"analysis.segments = {seg!r}: there are {n} file(s), indices 0..{n - 1}")
@@ -184,6 +224,31 @@ def _section(cls: Type, d: Optional[Dict[str, Any]], fname: str, what: str) -> A
     if unknown:
         raise KeyError(f"{fname}: unknown keys in '{what}': {sorted(unknown)}")
     return cls(**d)
+
+
+def _flatten(d: Optional[Dict[str, Any]], fname: str) -> Dict[str, Any]:
+    """The "analysis" section with its groups (GROUPS) opened: one flat dict of settings."""
+    flat: Dict[str, Any] = {}
+    for key, value in (d or {}).items():
+        items = value.items() if key in GROUPS else [(key, value)]
+        if key in GROUPS and not isinstance(value, dict):
+            raise TypeError(f"{fname}: analysis.{key} must be a {{...}} group of settings")
+        for k, v in items:
+            if key in GROUPS and k not in GROUPS[key]:
+                home = next((g for g, ks in GROUPS.items() if k in ks), None)
+                raise KeyError(f"{fname}: analysis.{key}.{k} is not a {key} setting"
+                               + (f" (it belongs in analysis.{home})" if home else ""))
+            if k in flat:
+                raise KeyError(f"{fname}: analysis.{k} is given twice")
+            flat[k] = v
+    return flat
+
+
+def _grouped(flat: Dict[str, Any]) -> Dict[str, Any]:
+    """The flat analysis settings, grouped as GROUPS (the general ones first)."""
+    grouped = {k: v for k, v in flat.items() if not any(k in ks for ks in GROUPS.values())}
+    grouped.update({g: {k: flat[k] for k in ks} for g, ks in GROUPS.items()})
+    return grouped
 
 
 def _rel(p: PathLike, base: PathLike) -> str:

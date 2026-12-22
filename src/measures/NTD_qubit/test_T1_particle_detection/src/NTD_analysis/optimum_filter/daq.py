@@ -22,10 +22,10 @@ from .config import Config, PathLike, RecordingConfig, scale_from_range
 
 #: sample formats written by the driver (drivers/DAQ/NIUSB-6289_v2/_constants.py): numpy dtype and code convention
 DAQ_FORMATS: Dict[str, Dict[str, Any]] = {
-    "uint32":  dict(datatype="<u4", signed=False),     # 18-bit offset-binary codes (bits from the manifest)
-    "uint16":  dict(datatype="<u2", signed=False),     # 16-bit offset binary
-    "int16":   dict(datatype="<i2", signed=True),      # 16-bit, centred on 0
-    "float32": dict(datatype="<f4", signed=None),      # already volts
+    "uint32":  dict(datatype="<u4", signed=False, suffix=".u32"),   # 18-bit offset-binary codes (bits from the manifest)
+    "uint16":  dict(datatype="<u2", signed=False, suffix=".u16"),   # 16-bit offset binary
+    "int16":   dict(datatype="<i2", signed=True, suffix=".i16"),    # 16-bit, centred on 0
+    "float32": dict(datatype="<f4", signed=None, suffix=".f32"),    # already volts
 }
 
 
@@ -52,6 +52,16 @@ def config_from_daq_run(run_dir: PathLike, channel: str = "ai9", segments: Optio
     fmt = DAQ_FORMATS[daq_type]
 
     entries = sorted((e for e in manifest if "file" in e and e.get("channel") == channel), key=lambda e: e["index"])
+    # a file still open when the run died (crash, power cut) has no manifest line yet: found by name
+    known = {e["index"] for e in entries}
+    for path in sorted(run_dir.glob(f"seg_*_{channel}_*{fmt['suffix']}")):
+        index = int(path.name.split("_")[1])
+        if index not in known:
+            prev = entries[-1] if entries else None
+            entries.append(dict(file=path.name, index=index,
+                                start_sample=(prev["start_sample"] + prev["n"]) if prev and "n" in prev else None))
+            print(f"[daq] {path.name}: no manifest line (the run did not close it), included from its size")
+    entries.sort(key=lambda e: e["index"])
     if segments is not None:
         entries = [e for e in entries if e["index"] in set(segments)]
     if not entries:
@@ -62,7 +72,16 @@ def config_from_daq_run(run_dir: PathLike, channel: str = "ai9", segments: Optio
         vpc, offset, bits = 1.0, 0.0, None
     else:
         bits = int(sc.get("bits", 18)) if daq_type == "uint32" else 16
-        vpc, offset = scale_from_range(sc["v_min_actual"], sc["v_max_actual"], bits, fmt["signed"])
+        c = sc.get("scaling_coeff")
+        if c:
+            # DAQmx's calibration polynomial (ascending powers) on its signed raw code of adc_bits; the real span is
+            # ~5 % wider than the nominal range (code 100000: 4.006 V, not 3.815). Linear part only: c2, c3 ~0.1 mV.
+            adc = int(sc.get("bits", 18))
+            half, step = 2 ** (adc - 1), 2 ** (adc - 16)
+            a, b = {"uint32": (1, -half), "int16": (step, 0), "uint16": (step, -half)}[daq_type]   # raw = a code + b
+            vpc, offset = c[1] * a, c[0] + c[1] * b
+        else:
+            vpc, offset = scale_from_range(sc["v_min_actual"], sc["v_max_actual"], bits, fmt["signed"])
 
     recording = RecordingConfig(files=[str(run_dir / e["file"]) for e in entries], rate=float(header["nominal_rate"]),
                                 datatype=fmt["datatype"], volts_per_code=vpc, name=name or run_dir.name)
