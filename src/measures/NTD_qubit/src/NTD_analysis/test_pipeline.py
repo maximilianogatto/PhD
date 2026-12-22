@@ -56,6 +56,7 @@ if __name__ == "__main__":                                # the pulse fits run i
         filt = tmp / "out/filter/filter.npz"
         assert filt.exists() and (tmp / "out/filter/build.log").stat().st_size > 0
         assert len(list((tmp / "out/filter").glob("*.png"))) >= 9, "build figures missing"
+        assert "Resolution, measured on noise" in (tmp / "out/filter/report.md").read_text(), "report missing"
         main(["apply", str(filt), str(cfg)])
         assert (tmp / "out/apply/apply.log").exists() and len(list((tmp / "out/apply").glob("*.png"))) >= 5
 

@@ -41,6 +41,49 @@ def build(config: Union[PathLike, Config], out: Optional[PathLike] = None) -> Pa
         noises = _noise(cfg, rec, events, cfg.analysis.N, save)
         peak, best = _template(cfg, rec, events, noises, save)
         path = _filter(cfg, rec, peak, best, noises, save, out / "filter.npz")
+        _report(cfg, rec, events, path, out)
+    return path
+
+
+def _report(cfg: Config, rec: Any, events: Any, filter_file: Path, out: Path) -> Path:
+    """report.md in the build folder: the settings, the resolution, the pulses used, and every figure in order."""
+    from .optimum_filter import OptimumFilter
+    of = OptimumFilter.load(filter_file, verbose=False)
+    meta, ana, r = of.metadata, cfg.analysis, rec
+    figs = sorted(out.glob("[0-9][0-9]_*.png"))
+    best = "; ".join(f"segment {k}: {v}" for k, v in meta.get("best", {}).items())
+    lines = [
+        f"# Optimum filter build: {r.name}", "",
+        f"Made {time.strftime('%Y-%m-%d %H:%M')} from `{cfg.path.name if cfg.path else 'the config'}`. "
+        f"Log: [build.log](build.log).", "",
+        "## Result", "",
+        "| | |", "|---|---|",
+        f"| Resolution, expected (theory) | {of.sigma_theory * 1e3:.3f} mV |",
+        f"| Resolution, measured on noise | {of.sigma_measured * 1e3:.3f} mV |",
+        f"| Pulses in the template | {meta.get('n_pulses')} |",
+        f"| Template window | {meta.get('template_window_ms')} ms |",
+        f"| Noise window | {meta.get('noise_window_ms')} ms ({meta.get('N_noise')} samples) |",
+        f"| Best pulses used | {best or '-'} |",
+        f"| Triggers per segment (pre-trigger) | {', '.join(f'{k}: {len(e)}' for k, e in zip(meta.get('segments', []), events))} |",
+        "",
+        "## Settings", "",
+        f"- Data: {r.name}, {len(r)} segment(s), {r.n_samples:,} samples = {r.duration_s / 3600:.2f} h at "
+        f"{r.rate:,.0f} S/s, {r.dtype.str}, 1 code = {r.volts_per_code * 1e6:.3f} uV",
+        f"- Segments: {meta.get('segments')} (`{ana.segments}`), from {ana.start_s} s to "
+        f"{'the end' if ana.stop_s is None else f'{ana.stop_s} s'}",
+        f"- Window: {ana.window_ms if ana.window_ms is not None else ''} ms = N {ana.N} samples",
+        f"- Pre-trigger: k = {ana.k} sigma, distance {ana.distance_s} s, max width {ana.max_width_ms} ms",
+        f"- Template: min SNR {ana.min_snr}, n_best {ana.n_best}, max shape deviation {ana.max_shape_dev}, "
+        f"refine {ana.refine}",
+        f"- Filter: info fraction {ana.info_fraction}, {ana.n_noise_check} noise windows to check the resolution",
+        "",
+        "## Figures", "",
+    ]
+    for f in figs:
+        lines += [f"### {f.stem[3:].replace('_', ' ')}", "", f"![{f.stem}]({f.name})", ""]
+    path = out / "report.md"
+    path.write_text("\n".join(lines))
+    print(f"report -> {path}")
     return path
 
 

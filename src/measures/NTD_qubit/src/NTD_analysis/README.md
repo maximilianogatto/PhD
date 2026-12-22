@@ -66,7 +66,7 @@ errors included. Their figures go to the same folder.
 |---|---|---|
 | `template PATH` | copies the commented example config | `PATH` |
 | `info CONFIG` | checks the config and the data files | nothing |
-| `build CONFIG [-o DIR]` | pre-trigger, noise, fits and template, filter | `filter.npz`, `build.log`, `events.npz`, 11 figures |
+| `build CONFIG [-o DIR]` | pre-trigger, noise, fits and template, filter | `filter.npz`, `report.md`, `build.log`, `events.npz`, 11 figures |
 | `apply FILTER CONFIG [-o DIR]` | pre-trigger, then the filter on every file | `results.h5`, `apply.log`, up to 7 figures |
 
 - `-o DIR` writes to another folder for one run. Without it, the folders are `build_dir` and `apply_dir` from the
@@ -83,6 +83,10 @@ errors included. Their figures go to the same folder.
 `01_signal_baseline`, `02_pretrigger_heights`, `03_noise_selection`, `04_noise_psd`, `05_noise_stability`,
 `06_best_pulse_fits`, `07_template`, `08_pulse_spectra`, `09_resolution`, `10_filter_composition`,
 `11_padded_template`.
+
+**`report.md`** (in `build_dir`) is written by `build` at the end: the result (resolution expected and measured,
+pulses used, triggers per segment), the settings used, and every figure above in order. Open it in VS Code
+(preview) or any Markdown viewer; it links to `build.log` and the PNG files in the same folder.
 
 `apply`, in `apply_dir`:
 `01_resolution_per_segment`, `02_noise_stability`, `03_triggers_heights`, `04_raw_vs_filtered`,
