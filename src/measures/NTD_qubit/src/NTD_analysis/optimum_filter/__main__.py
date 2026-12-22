@@ -44,13 +44,13 @@ def cmd_info(args: argparse.Namespace) -> None:
 
 def cmd_build(args: argparse.Namespace) -> None:
     from .pipeline import build
-    path = build(args.config, args.output)
+    path = build(args.config, args.output, verbose=args.verbose)
     print(f"\nfilter, log and figures -> {path.parent}\n  apply it:  optimum_filter apply {path} {args.config}")
 
 
 def cmd_apply(args: argparse.Namespace) -> None:
     from .pipeline import apply
-    path = apply(args.filter, args.config, args.output)
+    path = apply(args.filter, args.config, args.output, verbose=args.verbose)
     print(f"\nresults, log and figures -> {path.parent}\n  open them:  load_results(\"{path}\")")
 
 
@@ -69,11 +69,13 @@ def main(argv: Optional[List[str]] = None) -> None:
     s = sub.add_parser("build", help="build the filter from analysis.segments -> build_dir/filter.npz")
     s.add_argument("config")
     s.add_argument("-o", "--output", help="folder for the filter, log and figures (default: build_dir)")
+    s.add_argument("-v", "--verbose", action="store_true", help="more detail: the statistics of every segment, the pre-trigger's printout")
     s.set_defaults(func=cmd_build)
 
     s = sub.add_parser("apply", help="apply a saved filter to every segment of analysis.segments")
     s.add_argument("filter"); s.add_argument("config")
     s.add_argument("-o", "--output", help="folder for the results, log and figures (default: apply_dir)")
+    s.add_argument("-v", "--verbose", action="store_true", help="more detail: the statistics of every segment, the pre-trigger's printout")
     s.set_defaults(func=cmd_apply)
 
     args = p.parse_args(argv)

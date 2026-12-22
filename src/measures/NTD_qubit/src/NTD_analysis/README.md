@@ -69,6 +69,8 @@ errors included. Their figures go to the same folder.
 | `build CONFIG [-o DIR]` | pre-trigger, noise, fits and template, filter | `filter.npz`, `report.md`, `build.log`, `events.npz`, 11 figures |
 | `apply FILTER CONFIG [-o DIR]` | pre-trigger, then the filter on every file | `results.h5`, `apply.log`, up to 7 figures |
 
+- `-v` (verbose) on `build` and `apply` adds the statistics of every segment (mean, std, median in codes and mV)
+  and the pre-trigger's detailed printout, as in the notebook. Without it the log is shorter.
 - `-o DIR` writes to another folder for one run. Without it, the folders are `build_dir` and `apply_dir` from the
   config.
 - `apply` can use any saved filter: one built from another run, or one saved from a notebook with `of.save(...)`.

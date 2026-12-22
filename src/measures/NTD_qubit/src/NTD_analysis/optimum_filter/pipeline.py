@@ -13,6 +13,7 @@ can call them too:
 """
 from __future__ import annotations
 
+import os
 import sys
 import time
 import traceback
@@ -23,25 +24,29 @@ from typing import Any, Callable, Dict, Iterator, Optional, Union
 import numpy as np
 
 from .config import Config, PathLike
+from .report import banner
 
 
 # ============================================================================================================ build
-def build(config: Union[PathLike, Config], out: Optional[PathLike] = None) -> Path:
+def build(config: Union[PathLike, Config], out: Optional[PathLike] = None, verbose: bool = False) -> Path:
     """The filter from every segment of analysis.segments: pre-trigger -> noise of
     every segment (average PSD) -> pulse fits -> template from the best pulses of ALL segments -> filter and its
     resolution. Writes to `out` (default: build_dir of the config) filter.npz, build.log, events.npz and the
-    figures. Returns the path of filter.npz."""
+    figures. verbose: the statistics of every segment and the pre-trigger's detailed printout. Returns the path
+    of filter.npz."""
     cfg = _config(config)
     out = Path(out).resolve() if out else Path(cfg.build_dir)
     with _logged(out / "build.log"):
+        banner("build")
         save = _figures(out)
-        rec = _recording(cfg)
+        rec = _recording(cfg, verbose)
         _plot_signal(rec, cfg.segment_list()[0], save)
-        events = _pretrigger(cfg, rec, save, out / "events.npz")
+        events = _pretrigger(cfg, rec, save, out / "events.npz", verbose)
         noises = _noise(cfg, rec, events, cfg.analysis.N, save)
         peak, best = _template(cfg, rec, events, noises, save)
         path = _filter(cfg, rec, peak, best, noises, save, out / "filter.npz")
         _report(cfg, rec, events, path, out)
+        _summary(cfg)
     return path
 
 
@@ -105,7 +110,8 @@ def _plot_signal(rec: Any, segment: int, save: Callable[[str], None]) -> None:
     save("signal_baseline")
 
 
-def _pretrigger(cfg: Config, rec: Any, save: Callable[[str], None], events_file: Optional[Path] = None) -> Any:
+def _pretrigger(cfg: Config, rec: Any, save: Callable[[str], None], events_file: Optional[Path] = None,
+                verbose: bool = False) -> Any:
     """Pre-trigger on every segment of the config; the histogram of its heights."""
     from .plots import plot_heights
     from .pretrigger import PreTrigger
@@ -113,7 +119,7 @@ def _pretrigger(cfg: Config, rec: Any, save: Callable[[str], None], events_file:
     ana = cfg.analysis
     events = PreTrigger(k=ana.k, distance_s=ana.distance_s, window_s=ana.window_s, sigma=ana.sigma,
                         chunk_s=ana.chunk_s, n_workers=ana.n_workers, sigma_window_s=ana.sigma_window_s,
-                        max_width_ms=ana.max_width_ms, verbose=False).run(rec, ana.start_s, ana.stop_s,
+                        max_width_ms=ana.max_width_ms, verbose=verbose).run(rec, ana.start_s, ana.stop_s,
                                                                           segments=cfg.segment_list())
     if events_file is not None:
         events.save(events_file)
@@ -206,7 +212,8 @@ def _filter(cfg: Config, rec: Any, peak: Any, best: Dict[int, Any], noises: Any,
 
 
 # ============================================================================================================ apply
-def apply(filter_file: PathLike, config: Union[PathLike, Config], out: Optional[PathLike] = None) -> Path:
+def apply(filter_file: PathLike, config: Union[PathLike, Config], out: Optional[PathLike] = None,
+          verbose: bool = False) -> Path:
     """A saved filter on every segment of analysis.segments: pre-trigger -> the
     filter on every segment (the amplitude of every event; triggers on the filtered signal at analysis.trigger_k).
     Writes to `out` (default: apply_dir of the config) results.h5 (open it with load_results), apply.log and the
@@ -219,11 +226,12 @@ def apply(filter_file: PathLike, config: Union[PathLike, Config], out: Optional[
         raise FileNotFoundError(f"filter file not found: {filter_file}")
     out = Path(out).resolve() if out else Path(cfg.apply_dir)
     with _logged(out / "apply.log"):
+        banner("apply")
         save = _figures(out)
-        rec = _recording(cfg)
+        rec = _recording(cfg, verbose)
         of = OptimumFilter.load(filter_file)
         print(f"filter {filter_file}")
-        events = _pretrigger(cfg, rec, save)
+        events = _pretrigger(cfg, rec, save, verbose=verbose)
         res = _filter_all(cfg, rec, of, events)
         # the results first: a figure that fails (or Ctrl-C) must not cost the filtered run
         path = save_results(out / "results.h5", rec, events, res, of, filter_file=str(filter_file),
@@ -232,7 +240,15 @@ def apply(filter_file: PathLike, config: Union[PathLike, Config], out: Optional[
         _plot_resolution(cfg, rec, of, events, res, save)
         _plot_histograms(cfg, rec, events, res, save)
         _plot_pulses(rec, of, events, res, save)
+        _summary(cfg)
     return path
+
+
+def _summary(cfg: Config) -> None:
+    """The time and memory report at the end of a run (the data on disk, as it is memory-mapped)."""
+    from .report import summary
+    files = cfg.recording.files
+    summary(sum(os.path.getsize(f) for f in files), len(files))
 
 
 def _filter_all(cfg: Config, rec: Any, of: Any, events: Any) -> Any:
@@ -315,9 +331,12 @@ def _config(config: Union[PathLike, Config]) -> Config:
     return cfg
 
 
-def _recording(cfg: Config) -> Any:
+def _recording(cfg: Config, verbose: bool = False) -> Any:
+    """The recording, with its summary: one line per segment (with mean, std and median when verbose)."""
     from .recording import Recording
-    return Recording(cfg)
+    rec = Recording(cfg, verbose=False)
+    rec.report(stats=verbose)
+    return rec
 
 
 class _Tee:

@@ -69,6 +69,41 @@ def memory_line() -> str:
     return " ".join(parts) if parts else "memory: unknown"
 
 
+#: every finished Step of this run: (who, what, seconds, peak memory when it ended); banner() starts a new run
+_STEPS: list = []
+_T0 = [time.perf_counter()]
+
+
+def banner(command: str) -> None:
+    """The title block at the start of a run, then the clock summary() measures the run with."""
+    _STEPS.clear()
+    _T0[0] = time.perf_counter()
+    lines = ["OptimumFilter  -  QCT @ IFAE", f"{command}  -  {time.strftime('%Y-%m-%d %H:%M:%S')}"]
+    width = max(map(len, lines)) + 6
+    print("=" * width)
+    for line in lines:
+        print(f"   {line}")
+    print("=" * width + "\n")
+
+
+def summary(data_bytes: int, files: int) -> None:
+    """The elapsed time of every step (and its share of the run), and the memory: the data on disk and the process."""
+    total = time.perf_counter() - _T0[0]
+    print("\n" + "=" * 72)
+    print("Elapsed time report (s)")
+    print(f"  {'step':<44}{'time':>9}{'share':>8}{'peak memory':>14}")
+    for who, what, dt, peak in _STEPS:
+        mem = fmt_bytes(peak) if peak else "n/a"
+        print(f"  {(who + ': ' + what)[:44]:<44}{dt:9.2f}{100 * dt / total:7.1f}%{mem:>14}")
+    print(f"  {'total (wall clock)':<44}{total:9.2f}")
+    print("\nMemory")
+    print(f"  data: {files} file(s), {fmt_bytes(data_bytes)} in all (the whole recording). They are memory-mapped: only")
+    print("        the part in use is read into memory, so the whole file never has to fit in RAM.")
+    now, peak = rss_bytes(), peak_rss_bytes()
+    print(f"  this process now {fmt_bytes(now) if now else 'n/a'}, highest so far {fmt_bytes(peak) if peak else 'n/a'}")
+    print("=" * 72)
+
+
 def log(who: str, msg: str, verbose: bool = True) -> None:
     """Print one line prefixed with the name of the class that is talking."""
     if verbose:
@@ -95,8 +130,10 @@ class Step:
         return self
 
     def __exit__(self, *exc: object) -> None:
-        if self.verbose and exc[0] is None:
+        if exc[0] is None:
             dt = time.perf_counter() - self._t0
-            size = f" | arrays {fmt_bytes(self._arrays)}" if self._arrays else ""
-            print(f"[{self.who}] {self.what:.<44} {dt:6.2f} s{size} | {memory_line()}")
+            _STEPS.append((self.who, self.what, dt, peak_rss_bytes()))
+            if self.verbose:
+                size = f" | arrays {fmt_bytes(self._arrays)}" if self._arrays else ""
+                print(f"[{self.who}] {self.what:.<44} {dt:6.2f} s{size} | {memory_line()}")
         # returning None lets any exception raised inside the block propagate
