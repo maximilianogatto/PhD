@@ -53,7 +53,8 @@ import numpy as np
 
 from _constants import (ADC_BITS, ANCHOR_CANDIDATES,      # noqa: E402
                         DATATYPE_OF_SUFFIX, DTYPE_OF, INDEX_DTYPE,
-                        UNITS_OF)
+                        SUFFIX_OF, UNITS_OF)
+from livescope import RunFiles                            # noqa: E402
 
 
 # =============== Time to atomic seconds ==========================
@@ -239,7 +240,7 @@ def _edge_interp(idx, edges, atom_sec):
 
 
 def times_from_edges(sample_idx, edges, scans_per_second=None, clean=True,
-                     origin="start"):
+                     origin="start", manifest=None):
     """Atomic seconds for global scan indices, measured from `origin`.
 
     Edge k is exactly k atomic seconds after edge 0, so this interpolates
@@ -301,11 +302,44 @@ def times_from_edges(sample_idx, edges, scans_per_second=None, clean=True,
     (daq.ai.actual_rate(), or nominal_rate from the manifest) makes the filter
     exact; without it the median gap is used, which is the same answer unless
     more than half the edges are artefacts.
+
+    PASS THE MANIFEST FOR A RUN WITH GAPS. After a gap the AI task and the
+    counters restart, so the edge table is a series of gap-free blocks, each
+    on its own clock. With manifest= each block is cleaned and fitted on its
+    own, and placed after the previous one to the whole atomic second using
+    the wall times of the gap and resume lines (which only need to be right
+    to +-0.5 s). A gap without a resume line - a run recorded before the
+    counters were restarted with the AI task - raises: its post-gap edges are
+    offset by however many scans the board clocked but never delivered.
+    A first block with fewer than two edges (a gap in the first second or
+    two) is timed at scans_per_second, with a warning, instead of raising.
+    Without manifest= the table is treated as one block, as before.
     """
+    table = np.asarray(edges)
+    bridges = [] if manifest is None else _gap_bridges(manifest)
+    first = 0
+    while bridges and bridges[0]["sample"] == 0:     # nothing before it to keep
+        first = bridges.pop(0)["edge_index"]
+    cuts = [first] + [b["edge_index"] for b in bridges] + [len(table)]
+    edges = table[cuts[0]:cuts[1]]
+
     if clean:
         edges, _ = clean_edges(edges, scans_per_second)
 
     edges = np.asarray(edges, dtype=np.float64)
+    n_real0 = len(edges)
+    if n_real0 < 2 and bridges and scans_per_second:
+        # a gap came before the second edge: one second of nominal rate
+        # stands in for the ruler. A lone value cannot be told from the
+        # counter's start latch, so it is no ruler to snap the next block
+        # to either - that one is placed from wall times alone.
+        warnings.warn(f"{n_real0} 1 pps edge(s) before the gap at scan "
+                      f"{bridges[0]['sample']:,}: that stretch is timed at "
+                      f"the nominal rate and the next block placed from "
+                      f"wall times only (~10 ms)", stacklevel=2)
+        e0 = edges[0] if n_real0 else 0.0
+        edges = np.array([e0, e0 + scans_per_second])
+        n_real0 = 0
     if len(edges) < 2:
         raise ValueError(
             f"need at least two 1 pps edges to build a time axis, have "
@@ -314,7 +348,8 @@ def times_from_edges(sample_idx, edges, scans_per_second=None, clean=True,
             f"ai.time_axis() and accept the board's own clock")
 
     idx = np.asarray(sample_idx, dtype=np.float64)
-    atom_sec = _atomic_seconds(edges, scans_per_second)
+    atom_sec = (_atomic_seconds(edges, scans_per_second) if n_real0 >= 2
+                else np.array([0.0, 1.0]))
 
     # CHOOSING THE ZERO IS SLIDING THE KNOTS. atom_sec[0] is 0, so t=0 sits
     # whereever the first knot is - which starts out as edges[0]. Moving the
@@ -328,7 +363,96 @@ def times_from_edges(sample_idx, edges, scans_per_second=None, clean=True,
     else:
         shift = float(origin) - edges[0]     # any scan, e.g. origin=marks[2]
 
-    return _edge_interp(idx, edges + shift, atom_sec)
+    t = _edge_interp(idx, edges + shift, atom_sec)
+
+    # Each later block: its own fit, placed after the one before it.
+    knots, secs, offset = edges + shift, atom_sec, 0.0
+    # time of the last real edge, the ruler later blocks snap to
+    ref = (_edge_interp(edges[n_real0 - 1:n_real0], knots, secs)[0]
+           if n_real0 else None)
+    for j, bridge in enumerate(bridges, start=1):
+        n = bridge["sample"]
+        # the new task's scan n: the old fit at the anchor scan (the frozen
+        # count, or n for old manifests), plus the wall time from there
+        anchor = np.array([bridge["anchor"]], dtype=np.float64)
+        t_n = offset + _edge_interp(anchor, knots, secs)[0] + bridge["dt_wall"]
+        block = table[cuts[j]:cuts[j + 1]]
+        if clean:
+            block, _ = clean_edges(block, scans_per_second)
+        block = np.asarray(block, dtype=np.float64)
+        n_real = len(block)
+        if n_real >= 2:
+            secs = _atomic_seconds(block, scans_per_second)
+        else:
+            # too short to measure its own rate: carry the previous block's
+            slope = (knots[-1] - knots[-2]) / (secs[-1] - secs[-2])
+            block = (block[0] if n_real else float(n)) + np.array([0.0, slope])
+            secs = np.array([0.0, 1.0])
+        knots = block
+        offset = t_n - _edge_interp(np.array([n], dtype=np.float64), knots,
+                                    secs)[0]
+        if n_real:
+            # atomic seconds are whole seconds apart, so snap to the ruler
+            if ref is not None:
+                offset = ref + np.rint(offset - ref)
+            ref = offset + (secs[-1] if n_real >= 2 else 0.0)
+        else:
+            warnings.warn(f"no 1 pps edge between the gap at scan {n:,} and "
+                          f"the next one: that stretch is placed from wall "
+                          f"times only (~10 ms)", stacklevel=2)
+        sel = idx >= n
+        t[sel] = offset + _edge_interp(idx[sel], knots, secs)
+    return t
+
+
+def _gap_bridges(manifest):
+    """The gaps a time axis must cross, in order: [{sample, edge_index,
+    mark_index, anchor, dt_wall}]: the new block's scan `sample` comes dt_wall
+    seconds after the old block's scan `anchor`.
+
+    anchor is the old counter's frozen count - the last scan the old task
+    clocked - paired with stop_wall, when that task was stopped. Manifests
+    from before stop_wall existed use n and last_wall, when scan n-1 was
+    READ, which after a buffer overflow is seconds after it was clocked.
+
+    Raises for a gap that has data after it but no resume line: such a run
+    was recorded before the counters restarted with the AI task.
+    """
+    rate = run_header(manifest).get("nominal_rate")
+    gaps, resumes, starts, frozen = {}, {}, [], {}
+    for e in manifest:
+        if e.get("event") == "gap":
+            gaps.setdefault(e["sample"], e)
+        elif e.get("event") == "frozen":      # first one: the ORIGINAL task's
+            frozen.setdefault(e["sample"], e["count"])
+        elif e.get("event") == "resume":
+            resumes[e["sample"]] = e
+        elif "file" in e:
+            starts.append(e["start_sample"])
+
+    out = []
+    for n, gap in sorted(gaps.items()):
+        resume = resumes.get(n)
+        if resume is None or (n and gap.get("last_wall") is None):
+            if any(s >= n for s in starts):
+                raise ValueError(
+                    f"the manifest has a gap at scan {n:,} but no resume line "
+                    f"for it: the run was recorded before the 1 pps/marker "
+                    f"counters were restarted with the AI task, so every edge "
+                    f"after the gap is offset by the scans the board clocked "
+                    f"but never delivered. Times after scan {n:,} cannot be "
+                    f"trusted. Times before it can: pass edges and samples "
+                    f"from before the gap without manifest=.")
+            continue                      # the run ended in this gap
+        new_scan_n = resume["wall"] - resume["chunk_scans"] / rate
+        if gap.get("stop_wall") is not None and n in frozen:
+            anchor, dt = frozen[n], new_scan_n - gap["stop_wall"]
+        else:
+            anchor, dt = n, new_scan_n - (gap.get("last_wall") or 0.0)
+        out.append({"sample": n, "edge_index": resume["edge_index"],
+                    "mark_index": resume.get("mark_index", 0),
+                    "anchor": anchor, "dt_wall": dt})
+    return out
 
 def edge_report(edges, nominal_rate=None, verbose=True):
     """Is the 1 pps table of this run sound? Returns a dict, prints a summary.
@@ -489,10 +613,52 @@ def _configured_range(outdir, channel):
         f"samples span is unknown")
 
 
+def _raw_affine(dtype, bits):
+    """(a, b) with DAQmx's signed raw code = a * stored code + b, undoing what
+    acquire_chunks did to each stored format."""
+    half, step = 1 << (bits - 1), 1 << (bits - 16)
+    if dtype.kind == "i":           # int16:  signed >> (bits - 16)
+        return step, 0
+    if dtype.itemsize == 2:         # uint16: (signed + half) >> (bits - 16)
+        return step, -half
+    return 1, -half                 # uint32: signed + half
+
+
+def volts_per_code(outdir, channel=None):
+    """(volts_per_code, offset_volts) for a run's codes AS STORED:
+
+        volts = offset_volts + volts_per_code * code
+
+    With scaling_coeff in the manifest this is the calibration polynomial's
+    constant and linear terms (the c2, c3 terms dropped are ~0.1 mV at full
+    scale on this board, nothing near zero); without it, the nominal-range
+    map. load_run(units="volts") applies the full polynomial.
+    """
+    manifest, _ = load_long_run(outdir)
+    header = run_header(manifest)
+    channel = channel or channels_of(outdir, manifest)[0]
+    scaling = header["scaling"][channel]
+    dtype = DTYPE_OF[header.get("datatype", "float32")]
+    if dtype.kind == "f":
+        raise ValueError(f"{outdir} stores volts, not codes")
+    bits = int(scaling.get("bits", ADC_BITS))
+    coeff = scaling.get("scaling_coeff")
+    if coeff:
+        a, b = _raw_affine(dtype, bits)
+        return coeff[1] * a, coeff[0] + coeff[1] * b
+    v_min, v_max = scaling["v_min_actual"], scaling["v_max_actual"]
+    step = (v_max - v_min) / (65535 if dtype.itemsize == 2 else (1 << bits) - 1)
+    return step, v_min + (32768 * step if dtype.kind == "i" else 0.0)
+
+
 def _as_units(y, outdir, channel, units, header=None):
     """Convert between raw converter codes and volts, either direction.
 
-    ONE MAP, BOTH WAYS, and it is the standard offset-binary one:
+    codes -> volts uses the calibration polynomial the manifest records
+    (scaling_coeff, ascending powers of DAQmx's SIGNED raw code - the same
+    one DAQmx applies when it hands back float volts). It is ~5% steeper than
+    the nominal range: the converter spans a little past v_min..v_max. Runs
+    without it, and volts -> codes, use the nominal offset-binary map:
 
         volts = v_min + code * (v_max - v_min) / (2**bits - 1)
 
@@ -515,7 +681,13 @@ def _as_units(y, outdir, channel, units, header=None):
     header = header or {}
     scaling = (header.get("scaling") or {}).get(channel, {})
 
-    if stored_int:                              # codes -> volts
+    if stored_int and scaling.get("scaling_coeff"):     # codes -> volts
+        a, b = _raw_affine(y.dtype, int(scaling.get("bits", ADC_BITS)))
+        raw = np.asarray(y, dtype=np.float64) * a + b
+        return np.polynomial.polynomial.polyval(
+            raw, scaling["scaling_coeff"]).astype(np.float32)
+
+    if stored_int:                              # codes -> volts, nominal
         # OFFSET BINARY over the converter's full scale: code 0 is v_min and
         # 2**bits - 1 is v_max. Three numbers from the manifest and nothing
         # else, which is the same arithmetic the collaborating group applies
@@ -527,7 +699,13 @@ def _as_units(y, outdir, channel, units, header=None):
                 f"{channel}: this run holds raw codes but the manifest does "
                 f"not record the voltage range they span, so they cannot be "
                 f"turned into volts. Read it with units='codes'.")
-        span = (1 << int(scaling.get("bits", ADC_BITS))) - 1
+        if y.dtype.kind == "i":                 # int16: signed, 16 bits
+            y = np.asarray(y, dtype=np.float64) + 32768.0
+            span = 65535
+        elif y.dtype.itemsize == 2:             # uint16: offset binary, 16 bits
+            span = 65535
+        else:
+            span = (1 << int(scaling.get("bits", ADC_BITS))) - 1
         # float64 throughout, then one narrowing at the end, so the result is
         # the correctly-rounded float32 rather than one that accumulated two
         # float32 roundings on the way. Doing the arithmetic in float32 would
@@ -618,19 +796,41 @@ def iter_segments(outdir, channel=None, mmap=False, manifest=None,
         channel = names[0] if names else None
 
     header = run_header(manifest)
-    for entry in segment_entries(manifest, channel):
+    for entry in segment_entries(manifest, channel, outdir):
         path = outdir / entry["file"]
         dtype = _stored_dtype(entry, header)
-        y = (np.memmap(path, dtype=dtype, mode="r") if mmap
-             else np.fromfile(path, dtype=dtype))
+        # exactly n: a file can hold a partial chunk past what was recorded
+        y = (np.memmap(path, dtype=dtype, mode="r", shape=(entry["n"],)) if mmap
+             else np.fromfile(path, dtype=dtype, count=entry["n"]))
         y = _as_units(y, outdir, entry["channel"], units, header)
         i0 = entry["start_sample"]
         yield np.arange(i0, i0 + len(y), dtype=np.int64), y
 
 
-def segment_entries(manifest, channel=None):
-    """The manifest rows for one channel's segments, in segment order."""
-    return sorted((e for e in manifest if "file" in e and (channel is None or e.get("channel") == channel)), key=lambda e: e["index"])
+def segment_entries(manifest, channel=None, outdir=None):
+    """The manifest rows for one channel's segments, in segment order.
+
+    With outdir, also the data files on disk that have no manifest row: the
+    row is written only when a segment closes, so after a crash or a power
+    cut the last segment has none. Its length is taken from the file size.
+    """
+    entries = [e for e in manifest if "file" in e and (channel is None or e.get("channel") == channel)]
+    if outdir is not None:
+        listed = {e["file"] for e in entries}
+        for ch in [channel] if channel else channels_of(outdir, manifest):
+            files = RunFiles(outdir, ch)
+            for start, path in files.segments():
+                n = path.stat().st_size // files.bytes
+                if path.name in listed or n == 0:
+                    continue
+                warnings.warn(f"{path.name} has no manifest line (the run "
+                              f"did not close it): using {n:,} scans from its "
+                              f"file size, starting at scan {start:,}",
+                              stacklevel=2)
+                entries.append({"file": path.name, "channel": ch,
+                                "index": int(path.name.split("_")[1]),
+                                "start_sample": start, "n": n})
+    return sorted(entries, key=lambda e: e["index"])
 
 
 def load_run(outdir, channel=None, mmap=False, manifest=None,
@@ -652,9 +852,9 @@ def load_run(outdir, channel=None, mmap=False, manifest=None,
         names = channels_of(outdir, manifest)
         channel = names[0] if names else None
 
-    entries = segment_entries(manifest, channel)
+    entries = segment_entries(manifest, channel, outdir)
     if not entries:
-        return (np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.uint32 if units == "codes" else np.float32))
+        return (np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float32))
 
     # FILL ONE BUFFER, do not build a list and concatenate it. The manifest
     # already says how long the run is, so the answer can be allocated once
@@ -694,6 +894,60 @@ def load_run(outdir, channel=None, mmap=False, manifest=None,
     return idx, out[:pos]
 
 
+def convert_u32(src, dst, to="int16", block=1 << 24):
+    """Write a 16-bit copy of a .u32 run; the original is left untouched.
+
+    uint32 offset-binary code (0 = v_min), keeping the top 16 bits:
+        to="uint16":  u16 = code >> (bits - 16)                  0..65535
+        to="int16":   i16 = (code - 2**(bits-1)) >> (bits - 16)  signed, centred on 0
+    The manifest is copied with datatype/file names updated and the scaling
+    kept, so load_run(dst) gives volts the same way. Streams `block` samples
+    at a time, so a multi-GB run needs no RAM.
+    """
+    if to not in ("int16", "uint16"):
+        raise ValueError("to must be 'int16' or 'uint16'")
+    src, dst = Path(src), Path(dst)
+    dst.mkdir(parents=True, exist_ok=False)
+    manifest, _ = load_long_run(src)
+    start = next(e for e in manifest if e.get("event") == "start")
+    if start.get("datatype") != "uint32":
+        raise ValueError(f"{src} holds {start.get('datatype')!r}, not uint32")
+    out_dtype, suffix = DTYPE_OF[to], SUFFIX_OF[to]
+    lines = []
+    for e in manifest:
+        e = dict(e)
+        if e.get("event") == "start":
+            e["datatype"] = to
+        if "file" in e:
+            bits = int(start["scaling"][e["channel"]].get("bits", ADC_BITS))
+            half, shift = 1 << (bits - 1), bits - 16
+            name = Path(e["file"]).with_suffix(suffix).name
+            y = np.memmap(src / e["file"], dtype=DTYPE_OF["uint32"], mode="r")
+            with open(dst / name, "wb") as f:
+                for i in range(0, len(y), block):
+                    c = y[i:i + block].astype(np.int64)
+                    if c.max() >= 2 * half:
+                        raise ValueError(f"{e['file']}: code {c.max()} exceeds {bits} bits")
+                    f.write(((c - (half if to == "int16" else 0)) >> shift).astype(out_dtype).tobytes())
+            e["file"] = name
+        lines.append(json.dumps(e))
+    (dst / "manifest.jsonl").write_text("\n".join(lines) + "\n")
+    for other in ("edges.i64", "markers.i64", "run.json"):
+        if (src / other).exists():
+            data = (src / other).read_bytes()
+            if other == "run.json":      # keep it describing the files it sits beside
+                data = data.replace(b'"datatype": "uint32"', f'"datatype": "{to}"'.encode())
+            (dst / other).write_bytes(data)
+    formula = ("volts = v_min + code * (v_max - v_min) / 65535" if to == "uint16"
+               else "volts = v_min + (code + 32768) * (v_max - v_min) / 65535")
+    (dst / "README.txt").write_text(
+        f"Samples: {to}, little-endian, one file per segment ({suffix}).\n"
+        f"Source: 18-bit ADC code, offset binary (0 = v_min), top 16 bits kept.\n"
+        f"v_min and v_max per channel: manifest.jsonl, 'start' record "
+        f"(v_min_actual, v_max_actual).\n{formula}\n")
+    return dst
+
+
 def load_markers(outdir):
     """Marker scan indices for a run, or an empty array if there are none.
 
@@ -720,6 +974,11 @@ def marker_times(outdir):
         idx, y = load_run(outdir, "ai0")
         y[marks - idx[0]]              # the samples AT the markers
         np.diff(t)                     # how long the OPX spent between them
+
+    NaN for a marker that fell in a gap: latched by the old counter at or
+    past the gap's scan (scans clocked but never read, or the stopped
+    board), before the resume line. Its scan index would otherwise alias a
+    sample recorded after the gap. Drop them with marks[np.isfinite(t)].
     """
     outdir = Path(outdir)
     manifest, edges = load_long_run(outdir)
@@ -729,7 +988,15 @@ def marker_times(outdir):
 
     header = next((e for e in manifest if e.get("event") == "start"), {})
     rate = header.get("nominal_rate")
-    return marks, times_from_edges(marks, edges, scans_per_second=rate)
+    t = times_from_edges(marks, edges, scans_per_second=rate,
+                         manifest=manifest)
+    # Marks latched before a resume but at or past its gap's scan were
+    # latched while the old task clocked scans never read, or while it was
+    # stopped: no recorded sample is theirs.
+    pos = np.arange(len(marks))
+    for b in _gap_bridges(manifest):
+        t[(pos < b["mark_index"]) & (marks >= b["sample"])] = np.nan
+    return marks, t
 
 
 # ========================================================= HDF5 archiving
@@ -752,8 +1019,7 @@ def segment_to_hdf5(f32_path, start_sample=0, rate=None, channel=None,
         d = f.create_dataset("signal", data=y, chunks=True,
                              compression=compression,
                              compression_opts=compression_opts)
-        d.attrs["units"] = UNITS_OF["uint32" if np.issubdtype(y.dtype, np.integer)
-                                   else "float32"]
+        d.attrs["units"] = UNITS_OF[{"u": "uint16" if y.dtype.itemsize == 2 else "uint32", "i": "int16"}.get(y.dtype.kind, "float32")]
         d.attrs["start_sample"] = int(start_sample)
         d.attrs["n"] = int(len(y))
         if rate:

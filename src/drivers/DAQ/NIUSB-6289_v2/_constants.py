@@ -34,7 +34,8 @@ ADC_BITS = 18
 #: what the numbers mean. Adding a format is one row here, not three dicts.
 #:
 #:   float32   volts, already scaled by DAQmx
-#:   uint32    raw converter codes, offset binary - the interchange format
+#:   uint32    raw converter codes, offset binary, full 18 bits
+#:   int16     converter codes signed, truncated to 16 bits - the interchange format
 #: EXPLICITLY LITTLE-ENDIAN, not np.float32/np.uint32. Those are NATIVE order
 #: ("=") which merely happens to be little on x86 and ARM, so the byte order of
 #: an interchange format would be a property of whoever ran the acquisition.
@@ -43,6 +44,13 @@ ADC_BITS = 18
 SAMPLE_FORMATS = {
     "float32": {"suffix": ".f32", "dtype": np.dtype("<f4"), "units": "V"},
     "uint32":  {"suffix": ".u32", "dtype": np.dtype("<u4"), "units": "ADC codes"},
+    # int16: the 18-bit code, signed and centred on 0 (two's complement), with
+    # the two lowest bits dropped (code >> (bits-16)). What the receiving group
+    # asked for. volts = v_min + (i16 + 32768) * (v_max - v_min) / 65535
+    # uint16: the same, but unsigned offset binary: code >> (bits-16), 0 = v_min,
+    # 65535 = v_max. volts = v_min + code * (v_max - v_min) / 65535
+    "uint16":  {"suffix": ".u16", "dtype": np.dtype("<u2"), "units": "ADC codes (16-bit)"},
+    "int16":   {"suffix": ".i16", "dtype": np.dtype("<i2"), "units": "ADC codes (16-bit)"},
 }
 
 #: edges.i64 and markers.i64 - scan indices, on disk, same reasoning
@@ -53,10 +61,6 @@ SUFFIX_OF = {k: v["suffix"] for k, v in SAMPLE_FORMATS.items()}
 DTYPE_OF = {k: v["dtype"] for k, v in SAMPLE_FORMATS.items()}
 UNITS_OF = {k: v["units"] for k, v in SAMPLE_FORMATS.items()}
 DATATYPE_OF_SUFFIX = {v: k for k, v in SUFFIX_OF.items()}
-
-#: Bytes per sample. Every supported format is 4, which is what lets livescope
-#: seek into a growing file by sample index without knowing which one it is.
-SAMPLE_BYTES = 4
 
 # ============================================================== the device
 AI_CHANNELS = tuple(f"ai{i}" for i in range(32))
@@ -92,6 +96,7 @@ ROLES = ("off", "dc", "wave")
 OVERFLOW = -200279           # PC not reading the driver buffer fast enough
 FIFO_OVERFLOW = -200361      # USB not draining the onboard FIFO fast enough
 UNDERFLOW = -200621          # driver not writing fast enough
+READ_TIMEOUT_ERROR = -200284 # read timed out: samples not yet acquired
 
 # ================================================== counters and timestamps
 COUNTER_BITS = 32            # rolls over every 47.7 h at 25 kS/s

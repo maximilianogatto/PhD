@@ -346,12 +346,13 @@ class AnalogInput(InstrumentModule):
                       "property of the whole scan, not of a channel.\n"
                       "  float32  volts, scaled by DAQmx    (.f32 files)\n"
                       "  uint32   raw converter codes        (.u32 files)\n"
+                      "  int16    codes signed, top 16 bits  (.i16 files)\n"
                       "Codes plus scaling_coeff are a SUPERSET of volts: the "
                       "polynomial turns codes into volts exactly, while volts "
-                      "have already been rounded. int32 rather than uint32 "
-                      "because the ranges are bipolar and the codes are two's "
-                      "complement - read unsigned, every negative sample wraps "
-                      "to about 4.29e9.")
+                      "have already been rounded. Read as signed int32 and shifted "
+                      "to offset binary (code 0 = v_min), stored <u4. UNVERIFIED on hardware: "
+                      "acquire_chunks checks every chunk lands in 0..2**bits-1 "
+                      "and raises if the device's code convention differs.")
 
         self.add_parameter(
             "actual_rate", label="AI programmed rate", unit="S/s",
@@ -733,80 +734,6 @@ class AnalogInput(InstrumentModule):
         raise error
 
     #========================================================== acquisition
-    # def acquire(self):
-    #     """Acquire one record on every enabled channel.
-
-    #     Returns {channel name: 1-D array}, and stores it as the current scan
-    #     for the per-channel `trace` parameters. The arrays are all the same
-    #     length and share time_axis; they are NOT simultaneous - add each
-    #     channel's time_offset() if the skew matters.
-
-    #     WHY THIS DOES NOT CALL acquire_chunks(). The two look like the same
-    #     loop, and the duplication is real - about fifteen lines. It is kept on
-    #     purpose, for three reasons, in order of how much they matter:
-
-    #     1. WHEN _on_armed FIRES. Here it fires immediately after task.start(),
-    #        on the line below it, always, in this thread. acquire_chunks is a
-    #        GENERATOR: its body does not run at all until the caller asks for
-    #        the first chunk, so the task would be built and armed - and the
-    #        callback fired - at whatever moment the consumer happened to start
-    #        iterating. For a record that just returns an array that is
-    #        harmless; for the OPX handshake, where the callback launches the
-    #        job that emits the trigger, "whenever the caller gets round to it"
-    #        is not a specification.
-
-    #     2. WHEN THE TASK IS CLOSED. `with nidaqmx.Task()` inside a generator
-    #        only unwinds when the generator is exhausted, closed, or collected.
-    #        A caller who abandons it half way leaves the task open until the
-    #        garbage collector notices - and an open AI task holds the device.
-    #        Here the with-block is in a plain function, so it unwinds when the
-    #        function returns, exception or not.
-
-    #     3. SHAPE. This builds ONE 2-D array and slices it into rows, so the
-    #        whole record is two allocations. Going through acquire_chunks would
-    #        produce a dict of fresh arrays per chunk - five dicts a second for
-    #        the length of the record - and then need concatenating per channel.
-    #        Fine for streaming, where the point is that you never hold it all;
-    #        wasteful for a record you are going to hold anyway.
-
-    #     Use acquire_chunks when the record is too long for RAM, or when you
-    #     want to see it as it arrives. Use acquire() when you want the record.
-    #     """
-    #     n_target = self.n_samples()
-    #     rate = self._verify()[0]
-    #     chunk = max(100, min(n_target, int(rate // 5)))
-
-    #     with nidaqmx.Task() as task:
-    #         active = self._configure(task, chunk)
-    #         rate = float(task.timing.samp_clk_rate)
-    #         self._actual_rate = rate
-
-    #         reader = AnalogMultiChannelReader(task.in_stream)
-    #         # float64 is not a choice: DAQmxReadAnalogF64 writes doubles, and
-    #         # nidaqmx type-checks the array it is handed. The downcast to
-    #         # float32 happens on the copy below - 18 ADC bits sit inside
-    #         # float32's 24-bit mantissa with ~6 bits to spare, at any range.
-    #         buf = np.zeros((len(active), chunk), dtype=np.float64)
-
-    #         blocks = []
-    #         task.start()                       # arms; waits if triggered
-    #         if self._on_armed is not None:  #TODO: this is where the OPX job should be launched, but it is not yet implemented. We might run it and it acquisition in a thread.
-    #             self._on_armed()               # e.g. qm.execute(prog)
-    #         try:
-    #             while len(blocks) * chunk < n_target:
-    #                 reader.read_many_sample(buf, number_of_samples_per_channel=chunk, timeout=60.0)
-    #                 blocks.append(buf.astype(np.float32))   # copies, and halves the record
-    #         except nidaqmx.errors.DaqError as e:
-    #             raise RuntimeError(self._overflow_message(e, rate, len(active), len(blocks) * chunk)) from e
-    #         finally:
-    #             task.stop()
-    #     # Concatenate the blocks into one array, and trim to the requested length.
-    #     data = np.concatenate(blocks, axis=1)[:, :n_target]
-    #     self._last = {ch.short_name: data[i] for i, ch in enumerate(active)}
-    #     self._generation += 1  
-    #     return self._last
-    
-
     def acquire(self):
         """Acquire one record on every enabled channel and store all in the current scan, and trace of each channel can pick its own row out of that.
 
@@ -884,23 +811,26 @@ class AnalogInput(InstrumentModule):
                 buf = np.zeros((len(active), chunk), dtype=np.float64)
                 read = reader.read_many_sample
                 out_dtype = DTYPE_OF["float32"]
-            elif datatype == "uint32":
+            elif datatype in ("uint32", "int16", "uint16"):
                 # AnalogUnscaledReader has no generic read_many_sample - the
                 # method IS the type, so bind it here rather than at the call.
+                # Read SIGNED: the codes of a bipolar range are two's
+                # complement, and read_uint32 would hand negative samples
+                # back near 2**32. Shift by half the span afterwards to get
+                # offset binary (code 0 = v_min), stored as little-endian u4.
                 reader = AnalogUnscaledReader(task.in_stream)
-                buf = np.zeros((len(active), chunk), dtype=np.uint32)
-                read = reader.read_uint32
-                out_dtype = DTYPE_OF["uint32"]
+                buf = np.zeros((len(active), chunk), dtype=np.int32)
+                read = reader.read_int32
+                out_dtype = DTYPE_OF[datatype]
             else:
                 raise ValueError(
                     f"datatype {datatype!r} not supported - "
-                    f"'float32' (volts) or 'uint32' (raw codes)")
+                    f"'float32' (volts), 'uint32' (18-bit codes) or 'int16' or 'uint16'")
 
-            # If the device returns two's complement and read_uint32 merely
-            # reinterprets the bits, every negative sample comes back near
-            # 2**32 instead of inside the converter's own resolution. That is
-            # silent corruption, so look once, at the first chunk, rather than
-            # discovering it in the morning.
+            # Offset that turns signed (two's complement) codes into offset
+            # binary, per channel: half the converter's code span.
+            offsets = np.array([1 << (self._scaling.get(nm, {}).get("bits", ADC_BITS) - 1)
+                                for nm in names], dtype=np.int64)[:, None]
             code_ceiling = 1 << max((self._scaling.get(nm, {}).get("bits", ADC_BITS) for nm in names), default=ADC_BITS)
 
             n_done = 0  # number of samples done so far, per channel
@@ -915,14 +845,25 @@ class AnalogInput(InstrumentModule):
                     # a fresh copy per chunk, in the format the caller asked
                     # for - astype copies even when the dtype already matches,
                     # so the next read cannot overwrite what was yielded.
-                    if datatype == "uint32" and n_done == 0 and buf.max() >= code_ceiling:
-                        raise RuntimeError(
-                            f"read_uint32 returned codes up to {buf.max():,}, "
-                            f"beyond the converter's {code_ceiling - 1:,} - so "
-                            f"this device hands over TWO'S COMPLEMENT and the "
-                            f"unsigned read is reinterpreting negative samples "
-                            f"as ~4.29e9. Read with read_int32 and add "
-                            f"{code_ceiling >> 1:,} to get offset binary.")
+                    if datatype in ("uint32", "int16", "uint16"):
+                        signed = buf.astype(np.int64)
+                        if signed.min() < -offsets.max() or signed.max() >= offsets.max():
+                            raise RuntimeError(
+                                f"signed codes {signed.min():,}..{signed.max():,} "
+                                f"fall outside +-{int(offsets.max()):,} - the "
+                                f"device's raw code convention is not the "
+                                f"signed {code_ceiling.bit_length() - 1}-bit "
+                                f"one assumed here. Check "
+                                f"ai_raw_samp_justification in the manifest.")
+                        if datatype == "uint32":
+                            out = signed + offsets            # offset binary
+                        elif datatype == "int16":
+                            out = signed >> (code_ceiling.bit_length() - 1 - 16)
+                        else:                                 # uint16
+                            out = (signed + offsets) >> (code_ceiling.bit_length() - 1 - 16)
+                        yield n_done, {nm: out[i].astype(out_dtype) for i, nm in enumerate(names)}
+                        n_done += chunk
+                        continue
 
                     yield n_done, {nm: buf[i].astype(out_dtype) for i, nm in enumerate(names)}
                     n_done += chunk     # increment the number of samples done so far, per channel

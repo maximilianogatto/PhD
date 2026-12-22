@@ -13,6 +13,9 @@ ON-DISK LAYOUT
                         the first line records the run (channels, rates)
                         one line per closed FILE
                         one line per GAP, where an error interrupted the run
+                        one FROZEN line per gap: the count the old 1 pps
+                        counter froze at, paired with the gap's stop_wall
+                        one RESUME line at the first chunk after each gap
     edges.i64         1 pps positions, int64, as global SCAN indices
     markers.i64       event positions, int64, same units - written only when
                       marker.terminal is set, so a run without markers simply
@@ -42,6 +45,7 @@ data itself would tell you - only the manifest does.
 """
 
 import json
+import threading
 import time
 from pathlib import Path
 
@@ -140,7 +144,16 @@ class SegmentWriter:
 
         closed_wall = time.time()
         for channel in self.channels:
-            self.files[channel].close()
+            f = self.files[channel]
+            if f.closed:         # closed and logged by an earlier, failed call
+                continue
+            # write() goes channel by channel, so an interrupt between two
+            # leaves one file a chunk longer than n; cut it back to what the
+            # manifest line is about to say. Only then: on Windows truncating
+            # a file someone has memory-mapped fails, even to the same size.
+            if f.tell() != self.n * self.dtype.itemsize:
+                f.truncate(self.n * self.dtype.itemsize)
+            f.close()
             name = self.names[channel]
             self.log({"file": name, "channel": channel, "index": self.index,
                       "start_sample": self.start_scan, "n": self.n,
@@ -226,6 +239,16 @@ class SegmentWriter:
             edges.astype(INDEX_DTYPE, copy=False).tofile(self._edges)
             self._edges.flush() # flush so the tail of the file can be read while it is still being written
 
+    def resume(self, scan, chunk_scans):
+        """Log the first chunk after a gap. Records how many edges and marks
+        were written before it, because the counters were restarted with the
+        AI task and only entries after that point share the new scan clock."""
+        self.log({"event": "resume", "sample": scan, "wall": time.time(),
+                  "chunk_scans": chunk_scans,
+                  "edge_index": self._edges.tell() // INDEX_DTYPE.itemsize,
+                  "mark_index": (0 if self._marks is None else
+                                 self._marks.tell() // INDEX_DTYPE.itemsize)})
+
     def write_marks(self, marks):
         """Append marker scan indices. Opened on first use, so a run with no
         marker line simply has no markers.i64 rather than an empty one."""
@@ -236,7 +259,7 @@ class SegmentWriter:
         marks.astype(INDEX_DTYPE, copy=False).tofile(self._marks)
         self._marks.flush()
 
-    def close(self, scan):
+    def close(self):
         """Close the final segment and every file this writer owns."""
         self._close_segment()
         if self.convert_q is not None:
@@ -253,26 +276,42 @@ class LongRun:
     This class is a object to manipulate a long_run() thread. It is returned by long_run() when background=True, and can be used to check the status of the run, stop it, or wait for it to finish.
     """
 
-    def __init__(self, daq, thread, outdir):
-        self._daq, self._thread, self.outdir = daq, thread, Path(outdir)
+    def __init__(self, daq, target, outdir):
+        self._daq, self.outdir = daq, Path(outdir)
+        self.error = None            # the exception that ended the run, if any
+        self._thread = threading.Thread(target=self._run, args=(target,),
+                                        daemon=True, name="long_run")
+        self._thread.start()
+
+    def _run(self, target):
+        try:
+            target()
+        except BaseException as e:
+            self.error = e           # otherwise only printed by the thread
+            raise
 
     @property
     def alive(self):
         return self._thread.is_alive()
 
     def status(self):
-        """Live progress: scans, seconds, current segment."""
+        """Live progress: scans, seconds, current segment, and the error
+        that ended the run if one did."""
         return dict(self._daq._run_state, alive=self.alive,
-                    outdir=str(self.outdir))
+                    outdir=str(self.outdir),
+                    error=None if self.error is None else repr(self.error))
 
     def stop(self, timeout=60):
-        """Ask the run to finish; the current segment is closed cleanly."""
+        """Ask the run to finish; the current segment is closed cleanly.
+        Re-raises the error that ended the run, if one did."""
         self._daq._stop.set()
-        self._thread.join(timeout)
-        return not self.alive
+        return self.join(timeout)
 
     def join(self, timeout=None):
+        """Wait for the run. Re-raises the error that ended it, if one did."""
         self._thread.join(timeout)
+        if self.error is not None:
+            raise self.error
         return not self.alive
 
     def __repr__(self):

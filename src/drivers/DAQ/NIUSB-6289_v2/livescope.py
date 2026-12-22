@@ -42,9 +42,8 @@ from pathlib import Path
 
 import numpy as np
 
-from _constants import DTYPE_OF, SAMPLE_BYTES, SUFFIX_OF   # noqa: E402
+from _constants import DTYPE_OF, SUFFIX_OF   # noqa: E402
 
-BYTES = SAMPLE_BYTES       # every supported format is 4 bytes a sample
 
 
 class RunFiles:
@@ -75,6 +74,7 @@ class RunFiles:
         self.datatype = header.get("datatype", "float32")
         self.dtype = DTYPE_OF[self.datatype]
         self.suffix = SUFFIX_OF[self.datatype]
+        self.bytes = self.dtype.itemsize
         self.channel = channel or (self.channels[0] if self.channels else None)
         if self.channel is None:
             raise ValueError(f"no channels recorded in {manifest_path}")
@@ -103,7 +103,7 @@ class RunFiles:
                 previous = found.get(index - 1)
                 start = 0
                 if previous is not None:
-                    start = previous[0] + previous[1].stat().st_size // BYTES
+                    start = previous[0] + previous[1].stat().st_size // self.bytes
                 found[index] = (start, path)
         return [found[i] for i in sorted(found)]
 
@@ -113,7 +113,7 @@ class RunFiles:
         if not segments:
             return 0
         start, path = segments[-1]
-        return start + path.stat().st_size // BYTES
+        return start + path.stat().st_size // self.bytes
 
     def read(self, start_scan, n_scans):
         """Samples [start_scan, start_scan + n_scans), across segment joins.
@@ -124,14 +124,14 @@ class RunFiles:
         out = []
         want_from, want_to = start_scan, start_scan + n_scans
         for seg_start, path in self.segments():
-            seg_n = path.stat().st_size // BYTES
+            seg_n = path.stat().st_size // self.bytes
             seg_end = seg_start + seg_n
             if seg_end <= want_from or seg_start >= want_to:
                 continue
             lo = max(want_from, seg_start) - seg_start
             hi = min(want_to, seg_end) - seg_start
             out.append(np.fromfile(path, dtype=self.dtype,
-                                   count=hi - lo, offset=lo * BYTES))
+                                   count=hi - lo, offset=lo * self.bytes))
         if not out:
             return np.zeros(0, dtype=self.dtype)
         return np.concatenate(out)

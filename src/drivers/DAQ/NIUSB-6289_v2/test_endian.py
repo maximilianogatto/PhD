@@ -8,7 +8,7 @@ bytes that land on disk.
 import sys, tempfile, time
 from pathlib import Path
 import numpy as np
-sys.path.insert(0, "/Users/maximilianogatto/Library/CloudStorage/OneDrive-Personal/PhD/src/drivers/DAQ/NIUSB-6289_v2")
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _longrun import SegmentWriter
 
 import _constants as C
@@ -38,7 +38,7 @@ for order, label in (("<u4", "little-endian input"),
                                "bits": 18}}, "wall": time.time()})
     w.write({"ai1": np.array(VALUES, dtype=order)}, 0)
     w.write_edges(np.array([1], dtype=order.replace("u4", "i8")))
-    w.close(len(VALUES))
+    w.close()
 
     seg = next(OUT.glob("*.u32"))
     raw = seg.read_bytes()

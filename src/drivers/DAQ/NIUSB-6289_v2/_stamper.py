@@ -65,7 +65,7 @@ from qcodes.instrument import InstrumentModule
 from qcodes.validators import Enum
 
 from _constants import (COUNTER_BITS, DRAIN_ERROR_BACKOFF,   # noqa: E402
-                        MAX_DRAIN_ERRORS, READ_TIMEOUT)
+                        MAX_DRAIN_ERRORS, READ_TIMEOUT, READ_TIMEOUT_ERROR)
 
 
 class ScanStamper(InstrumentModule):
@@ -93,6 +93,8 @@ class ScanStamper(InstrumentModule):
         # --- 32-bit unwrap state
         self._raw_last = None        # last raw counter value seen
         self._offset = 0             # 2**32 added per rollover
+        self._base = 0               # scan index the counter's 0 stands for
+        self.stopped_error = None    # set if the reader gave up mid-run
 
         self.add_parameter(
             "terminal", label=f"{name} input terminal",
@@ -162,11 +164,15 @@ class ScanStamper(InstrumentModule):
         return task
 
     # =============================================================== control
-    def start(self):
+    def start(self, base=0):
         """Start the counter and the thread that drains it.
 
         Call this BEFORE starting the AI task: it counts the AI sample clock,
         so it has to be watching before that clock runs.
+
+        base is the scan index the new count starts from: long_run restarts
+        the counter with every AI task it rebuilds after a gap, and the new
+        task's scan 0 is scan `base` of the run.
         """
         if self._task is not None:
             raise RuntimeError(
@@ -187,6 +193,8 @@ class ScanStamper(InstrumentModule):
         # falsely detected, and every index gains a spurious 2**32.
         self._raw_last = None
         self._offset = 0
+        self._base = base
+        self.stopped_error = None
 
         task = self._task
 
@@ -198,18 +206,24 @@ class ScanStamper(InstrumentModule):
                                       timeout=READ_TIMEOUT)
                 except nidaqmx.errors.DaqError as e:
                     # A read timeout is normal and costs READ_TIMEOUT, so
-                    # looping straight back is right for it. Anything that
+                    # loop straight back without counting it: a marker line
+                    # can be quiet for minutes, and counting timeouts gave up
+                    # on it after ~75 s for the rest of the run. Anything that
                     # fails IMMEDIATELY - a disconnected card, an aborted
                     # task - would spin this thread at 100% CPU for the rest
                     # of a week-long run, so back off and eventually give up.
                     # The run itself continues; it just stops getting values,
                     # which the manifest will show.
+                    if getattr(e, "error_code", None) == READ_TIMEOUT_ERROR:
+                        continue
                     consecutive_errors += 1
                     if consecutive_errors >= MAX_DRAIN_ERRORS:
                         self.log.error(
                             "%s counter failed %d times in a row (%s); giving "
                             "up for this run", self.short_name,
                             consecutive_errors, e)
+                        # long_run polls this and writes it to the manifest
+                        self.stopped_error = str(e).splitlines()[0]
                         return
                     self._halt.wait(DRAIN_ERROR_BACKOFF)
                     continue
@@ -258,7 +272,8 @@ class ScanStamper(InstrumentModule):
             self.root_instrument.release_counter(self.counter())
 
     def collect(self):
-        """Values accumulated since the last call, as global scan indices.
+        """Values accumulated since the last call, as global scan indices
+        (the counter's value plus the `base` given to start()).
 
         Never blocks - it only drains the queue the reader thread fills.
 
@@ -278,5 +293,5 @@ class ScanStamper(InstrumentModule):
             if self._raw_last is not None and value < self._raw_last:
                 self._offset += 1 << COUNTER_BITS        # rolled over
             self._raw_last = value
-            out[i] = value + self._offset
+            out[i] = value + self._offset + self._base
         return out

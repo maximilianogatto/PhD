@@ -62,7 +62,7 @@ except ImportError:                            # the driver still works
 from _constants import (AI_CHANNELS, AI_MAX_MULTI_FALLBACK,   # noqa: E402
                         AI_MAX_SINGLE_FALLBACK, AI_RANGES,
                         AO_CHANNELS, COUNTERS, M_SERIES_DEFAULTS,
-                        PFI_LINES)
+                        DTYPE_OF, PFI_LINES)
 
 # DEFAULT counter terminals, from the M Series user manual. NOT a restriction:
 # every PFI line on an M Series board is fully routable to every timing signal,
@@ -864,23 +864,6 @@ class USB6289(Instrument):
         for note in notes:
             print(f"  {note}")
             
-    def board_pinnout(self, verbose=True):
-        """Print the board's pinout table, from pinout_6289.py.
-
-        The table is a dict of {signal: [pin, ...]}, so a signal that lives on
-        multiple pins (grounds) is listed once with all its pins. The table is
-        not part of the driver, because it is not needed to run the board.
-        """
-        if pin_of is None:
-            print("pinout_6289.py not importable - cannot show pinout")
-            return
-        if verbose:
-            print(f"{self.name}: {self.device} pinout")
-            for signal, pins in sorted(pin_of._table.items()):
-                print(f"  {signal:<12} -> {', '.join(str(p) for p in pins)}")
-        return pin_of._table
-        
-
     # ============================================================ long runs
     def long_run(self, outdir, hours=None, rotate_minutes=None, restart=True,
                  background=False, live_decimate=100, live_seconds=60,
@@ -949,17 +932,18 @@ class USB6289(Instrument):
                 "no analog input is enabled - there is nothing to record. "
                 "Try daq.ai.enable('ai0').")
 
+        # Both modes: a stop() left over from an earlier run would otherwise
+        # end this one after its first chunk.
+        self._stop.clear()
+        args = (outdir, hours, rotate_minutes, restart, live_decimate,
+                live_seconds, to_hdf5, verbose, datatype, use_pps, use_marker)
         if background:
-            self._stop.clear()
-            thread = threading.Thread(target=self.long_run, daemon=True,
-                            kwargs=dict(outdir=outdir, hours=hours,
-                            rotate_minutes=rotate_minutes, restart=restart,
-                            background=False, live_decimate=live_decimate,
-                            live_seconds=live_seconds, to_hdf5=to_hdf5,
-                            require_pps=require_pps, verbose=verbose))
-            thread.start()
-            return LongRun(self, thread, outdir)
+            return LongRun(self, lambda: self._record(*args), outdir)
+        return self._record(*args)
 
+    def _record(self, outdir, hours, rotate_minutes, restart, live_decimate,
+                live_seconds, to_hdf5, verbose, datatype, use_pps, use_marker):
+        """long_run's acquisition loop, after validation."""
         channels = [c.short_name for c in self.ai.active]
         rate, conv_rate = self.ai.actual_rate(), self.ai.conv_rate()
         # None = never rotate: ONE file per channel for the whole run.
@@ -969,10 +953,8 @@ class USB6289(Instrument):
         rotate_scans = (None if rotate_minutes is None else int(round(rotate_minutes * 60 * rate)))
         stop_scans = None if hours is None else int(round(hours * 3600 * rate))
 
-        (outdir / "run.json").write_text(json.dumps(self.describe(), indent=2, default=str))
-
         if verbose:
-            gb_day = rate * 4 * len(channels) * 86400 / 1e9
+            gb_day = rate * DTYPE_OF[datatype].itemsize * len(channels) * 86400 / 1e9
             print(f"long run -> {outdir}")
             rotation = ("one file per channel" if rotate_minutes is None
                         else f"rotating every {rotate_minutes} min")
@@ -1000,6 +982,9 @@ class USB6289(Instrument):
         writer = SegmentWriter(outdir, channels, rate, rotate_scans,
                                convert_q=convert_q, verbose=verbose,
                                datatype=datatype)
+        # Only now: SegmentWriter refuses a folder holding an earlier run,
+        # and writing first would have overwritten that run's run.json.
+        (outdir / "run.json").write_text(json.dumps(self.describe(), indent=2, default=str))
         # THE HEADER HAS TO CARRY THE FORMAT. A .f32 and a .i32 are both four
         # bytes a sample and neither says what it is; and raw codes without
         # the range and the polynomial that produced them are unreadable. The
@@ -1018,6 +1003,16 @@ class USB6289(Instrument):
         n = 0   # scans written so far, across all segments. 
         chunks = None                # the live generator, closed in the finally
         arm_on_start = True          # see the acquire_chunks call below
+        resuming = False             # True until the first chunk after a gap
+        last_wall = None             # wall time of the last chunk written
+        stopped = {}                 # stampers that gave up: {name: error}
+        stampers = [s for s, on in ((self.pps, use_pps),
+                                    (self.marker, use_marker)) if on]
+
+        def stamper_stopped(name, error):
+            stopped[name] = error
+            writer.log({"event": "stamper_stopped", "name": name,
+                        "error": error, "sample": n, "wall": time.time()})
         if use_marker:
             self.marker.start()   # before the AI task, same as the counter below
         if use_pps:
@@ -1036,6 +1031,11 @@ class USB6289(Instrument):
                     chunks = self.ai.acquire_chunks(duration=None, start_armed=arm_on_start, datatype=datatype) # this is a generator, so it does not block until the whole run is done
                     arm_on_start = False
                     for _, chunk in chunks:
+                        if resuming:
+                            # before this chunk's edges are written: the resume
+                            # line records where the new counters' entries begin
+                            writer.resume(n, len(chunk[channels[0]]))
+                            resuming = False
                         if n == 0:
                             # WHEN THE TRIGGER FIRED, as well as it can be
                             # known. The "start" line above is written while
@@ -1067,7 +1067,12 @@ class USB6289(Instrument):
                         if live_decimate:
                             self._append_live(chunk, channels[0], n, live_decimate)
 
-                        self._run_state = {"scans": n, "seconds": n / rate, "segment": writer.index, "channels": channels,"wall": time.time()}
+                        for s in stampers:
+                            if s.stopped_error and s.short_name not in stopped:
+                                stamper_stopped(s.short_name, s.stopped_error)
+
+                        last_wall = time.time()
+                        self._run_state = {"scans": n, "seconds": n / rate, "segment": writer.index, "channels": channels,"wall": last_wall, "stamper_stopped": dict(stopped)}
 
                         if self._stop.is_set():
                             if verbose:
@@ -1079,7 +1084,19 @@ class USB6289(Instrument):
                     if verbose:
                         print(f"\n  stopped by user at {n / rate:,.1f} s")
                 except (nidaqmx.errors.DaqError, RuntimeError, OSError) as e:
-                    writer.log({"event": "gap", "sample": n, "wall": time.time(),"error": str(e).splitlines()[0]})
+                    # Stop the old AI task FIRST (an OSError from the writer
+                    # leaves it running) so stop_wall is when its clock - and
+                    # the counters' count, frozen from here on - stopped.
+                    # postprocess places the resumed block from that frozen
+                    # count and stop_wall. last_wall (when scan n-1 was READ)
+                    # is kept for old readers only: after an overflow the
+                    # reader was a whole buffer, seconds, behind the clock.
+                    if chunks is not None:
+                        try:
+                            chunks.close()
+                        except Exception:   # a dead task must not end the run here
+                            pass
+                    writer.log({"event": "gap", "sample": n, "wall": time.time(), "stop_wall": time.time(), "last_wall": last_wall, "error": str(e).splitlines()[0]})
                     if not restart:
                         raise
                     if verbose:
@@ -1089,6 +1106,32 @@ class USB6289(Instrument):
                     if self._stop.wait(5.0):
                         break
                     writer.rotate(n)   # a gap is always a file boundary
+                    # The new AI task numbers its scans from 0 again, while
+                    # the counters still count the old task's clock (which ran
+                    # on past n into scans that were never read). Restart them
+                    # with it, counting from n. What they latched so far is
+                    # written first, in the old numbering, before the resume
+                    # line's edge_index/mark_index.
+                    for s, write in ((self.pps, writer.write_edges),
+                                     (self.marker, writer.write_marks)):
+                        if s not in stampers:
+                            continue
+                        s.stop()
+                        latched = s.collect()
+                        write(latched)
+                        # pps edges during the 5 s wait all latch the count
+                        # the old clock froze at: the last scan it clocked,
+                        # which postprocess pairs with stop_wall
+                        if (s is self.pps and len(latched) > 1
+                                and latched[-1] == latched[-2]):
+                            writer.log({"event": "frozen", "sample": n,
+                                        "count": int(latched[-1])})
+                        try:
+                            s.start(base=n)
+                            stopped.pop(s.short_name, None)
+                        except Exception as err:   # run on without it
+                            stamper_stopped(s.short_name, str(err).splitlines()[0])
+                    resuming = True
                     continue           # back into the acquisition loop
                 break                  # the chunk loop ended on its own terms
         finally:
@@ -1113,7 +1156,7 @@ class USB6289(Instrument):
                 # atomic seconds of every run were dropped on the floor - the
                 # edges were latched, they just never reached the file.
                 writer.write_edges(self.pps.collect())
-            writer.close(n)
+            writer.close()
 
         if verbose:
             n_edges = (outdir / "edges.i64").stat().st_size // 8
