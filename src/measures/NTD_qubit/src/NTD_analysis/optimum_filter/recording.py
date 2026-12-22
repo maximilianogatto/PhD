@@ -152,6 +152,14 @@ class Segment:
                            percentiles={q: pct(q) for q in percentiles}, exact=exact)
         return self._stats
 
+    def sample_stats(self, max_samples: int = 2_000_000) -> Dict[str, float]:
+        """Quick statistics from a regular subsample (every step-th sample, about max_samples of them), in CODES.
+        Seconds instead of the minutes of stats(); mean, std, min, max and median are approximate. Not cached."""
+        step = max(1, self.n_samples // max_samples)
+        x = np.asarray(self.codes[::step], dtype=np.float64)
+        return dict(n=self.n_samples, mean=float(x.mean()), std=float(x.std()), min=float(x.min()),
+                    max=float(x.max()), median=float(np.median(x)), step=step)
+
     def baseline(self, block_s: float = 10.0, n_workers: Optional[int] = 4) -> Tuple[np.ndarray, np.ndarray]:
         """The baseline level over time: the MEDIAN of every block_s block (pulses do not move a median), read block
         by block. Returns (t [s, block centres from the start of the segment], median [codes]).
@@ -332,21 +340,24 @@ class Recording:
         hours = self.config.metadata.get("daq_segment_index") if self.config is not None else None
         head = f"  {'seg':>4} {'DAQ hour':>8} {'file':<40} {'samples':>12} {'minutes':>8}"
         print(head + (f" {'mean':>11} {'std':>8} {'median':>10} {'median [mV]':>12} {'std [mV]':>9}" if stats else ""))
+        if stats:
+            print("  statistics from a subsample of every segment (about 2 million samples each): approximate")
+        sub = {i: seg.sample_stats() for i, seg in self.segments.items()} if stats else {}
         for i, seg in self.segments.items():
             hour = hours[i] if hours and i < len(hours) else ""
             where = Path(seg.file).name[:40] if seg.file else ("in RAM" if not isinstance(seg.codes, np.memmap) else "")
             line = f"  {i:>4} {hour!s:>8} {where:<40} {seg.n_samples:>12,} {seg.duration_s / 60:>8.1f}"
             if stats:
-                quiet, seg.verbose = seg.verbose, False                # no timing lines inside the table
-                st = seg.stats()
-                seg.verbose = quiet
+                st = sub[i]
                 line += (f" {st['mean']:>11,.1f} {st['std']:>8.1f} {st['median']:>10,.1f}"
                          f" {seg.to_volts(st['median']) * 1e3:>12.2f} {st['std'] * seg.volts_per_code * 1e3:>9.3f}")
             print(line)
         if stats and len(self) > 1:
-            st = self.stats()
-            print(f"  {'all':>4} {'':>8} {'':<40} {st['n']:>12,} {self.duration_s / 60:>8.1f} "
-                  f"{st['mean']:>11,.1f} {st['std']:>8.1f} {'':>10} {'':>12} {st['std'] * self.volts_per_code * 1e3:>9.3f}")
+            n = sum(s["n"] for s in sub.values())
+            mean = sum(s["n"] * s["mean"] for s in sub.values()) / n
+            std = float(np.sqrt(sum(s["n"] * (s["std"] ** 2 + (s["mean"] - mean) ** 2) for s in sub.values()) / n))
+            print(f"  {'all':>4} {'':>8} {'':<40} {n:>12,} {self.duration_s / 60:>8.1f} "
+                  f"{mean:>11,.1f} {std:>8.1f} {'':>10} {'':>12} {std * self.volts_per_code * 1e3:>9.3f}")
 
     def __repr__(self) -> str:
         return f"Recording({self.name!r}, {len(self)} segment(s), {self.duration_s / 3600:.2f} h)"

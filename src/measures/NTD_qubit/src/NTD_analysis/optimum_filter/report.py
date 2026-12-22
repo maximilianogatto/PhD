@@ -74,16 +74,29 @@ _STEPS: list = []
 _T0 = [time.perf_counter()]
 
 
+#: the title, in block letters (drawn for this package; no font library needed)
+_TITLE = [
+    " ███  ████  █████ █████ █   █ █   █ █   █    █████ █████ █     █████ █████ ████  ",
+    "█   █ █   █   █     █   ██ ██ █   █ ██ ██    █       █   █       █   █     █   █ ",
+    "█   █ ████    █     █   █ █ █ █   █ █ █ █    ████    █   █       █   ████  ████  ",
+    "█   █ █       █     █   █   █ █   █ █   █    █       █   █       █   █     █  █  ",
+    " ███  █       █   █████ █   █  ███  █   █    █     █████ █████   █   █████ █   █ ",
+]
+
+
 def banner(command: str) -> None:
     """The title block at the start of a run, then the clock summary() measures the run with."""
     _STEPS.clear()
     _T0[0] = time.perf_counter()
-    lines = ["OptimumFilter  -  QCT @ IFAE", f"{command}  -  {time.strftime('%Y-%m-%d %H:%M:%S')}"]
-    width = max(map(len, lines)) + 6
-    print("=" * width)
-    for line in lines:
-        print(f"   {line}")
-    print("=" * width + "\n")
+    rule = "=" * max(map(len, _TITLE))
+    print(rule)
+    print()
+    for line in _TITLE:
+        print("  " + line)
+    print()
+    print("  OptimumFilter  -  QCT @ IFAE")
+    print(f"  {command}  -  {time.strftime('%Y-%m-%d %H:%M:%S')}")
+    print(rule + "\n")
 
 
 def summary(data_bytes: int, files: int) -> None:
