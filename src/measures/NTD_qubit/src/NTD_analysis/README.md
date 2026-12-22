@@ -18,15 +18,18 @@ You can run it in two ways:
 
 ## 1. Setup
 
-You need the `QAnalysis` conda environment (numpy, scipy, matplotlib, h5py). Run these three lines in the terminal:
+You need the `QAnalysis` conda environment (numpy, scipy, matplotlib, h5py). Go to the folder of this README
+(`src/NTD_analysis`, wherever your copy of the repository is) and run:
 
 ```bash
 conda activate QAnalysis
-export PATH="$PATH:$HOME/Library/CloudStorage/OneDrive-Personal/PhD/src/measures/NTD_qubit/test_T1_particle_detection/src/NTD_analysis/bin"
+export PATH="$PATH:$PWD/bin"
 optimum_filter --help
 ```
 
-The `export` line lasts until you close the terminal. To keep it, add the same line to the end of `~/.zshrc`.
+`$PWD` is the folder you are in, so run the `export` line from `src/NTD_analysis`. It lasts until you close the
+terminal. To keep it, add it to the end of `~/.zshrc` with the full path written out (`$PWD` would be wherever a new
+terminal starts), e.g. `export PATH="$PATH:/path/to/repo/src/measures/NTD_qubit/src/NTD_analysis/bin"`.
 
 `bin/optimum_filter` is a small launcher, the same as `python -m optimum_filter`. With `bin` on your PATH it works
 from any folder. The examples below run from `src/NTD_analysis`, because their paths start from there.
