@@ -317,7 +317,8 @@ def _plot_pulses(rec: Any, of: Any, events: Any, res: Any, save: Callable[[str],
     for picks, title, name in [
             (events.largest(10), "the 10 largest pre-trigger events (raw search)", "largest_pretrigger"),
             (res.largest_triggers(10), "the 10 largest triggers on the filtered signal", "largest_triggers"),
-            (only[:10], "the 10 largest triggers found only with the filter", "filter_only")]:
+            (only[:10], "the 10 largest triggers found only with the filter", "filter_only"),
+            (res.filter_only(10, smallest=True), "the 10 lowest triggers found only with the filter", "filter_lowest")]:
         if len(picks):
             plot_filtered_events(rec, of, picks, res=res)
             plt.suptitle(title)

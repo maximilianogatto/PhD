@@ -92,7 +92,8 @@ pulses used, triggers per segment), the settings used, and every figure above in
 
 `apply`, in `apply_dir`:
 `01_resolution_per_segment`, `02_noise_stability`, `03_triggers_heights`, `04_raw_vs_filtered`,
-`05_largest_pretrigger`, `06_largest_triggers`, `07_filter_only`.
+`05_largest_pretrigger`, `06_largest_triggers`, `07_filter_only`, `08_filter_lowest` (the 10 smallest triggers
+the filter finds that the pre-trigger missed; they depend on `trigger_k`).
 
 With only one file there is no noise-stability figure, so the later numbers shift down by one.
 

@@ -462,9 +462,9 @@ class FilterResults(List[FilterResult]):
         rows.sort(key=lambda x: -x[0])
         return [(s, t) for _, s, t in rows[:n]]
 
-    def filter_only(self, n: Optional[int] = 10, tol_ms: float = 3.0) -> List[Tuple[int, int]]:
+    def filter_only(self, n: Optional[int] = 10, tol_ms: float = 3.0, smallest: bool = False) -> List[Tuple[int, int]]:
         """Triggers of the filter with NO pre-trigger event within tol_ms: what the filter finds that the raw search
-        missed. The n largest ([(segment, sample), ...]; n=None: all of them)."""
+        missed. The n largest, or the n smallest with smallest=True ([(segment, sample), ...]; n=None: all)."""
         rows = []
         for r, e in zip(self, self.input_events):
             peaks = np.sort(np.asarray(e.peaks)) if e is not None and len(e) else np.zeros(0, dtype=np.int64)
@@ -474,7 +474,7 @@ class FilterResults(List[FilterResult]):
                 near = [abs(int(peaks[i]) - int(t)) for i in (j - 1, j) if 0 <= i < len(peaks)]
                 if not near or min(near) > tol:
                     rows.append((float(a), r.segment, int(t)))
-        rows.sort(key=lambda x: -x[0])
+        rows.sort(key=lambda x: x[0] if smallest else -x[0])
         return [(s, t) for _, s, t in (rows if n is None else rows[:n])]
 
     def report(self) -> None:
